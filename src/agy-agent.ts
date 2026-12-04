@@ -4,8 +4,16 @@
  * Uses zero DSH system prompts, zero DSH tools, and zero DSH LLM calls.
  * Every user prompt is forwarded directly to `agy acp`, while ACP streaming
  * chunks, thoughts, tool calls, tool results, usage, titles, and permission
- * requests are projected into native DSH `SessionEvent`s and live frames so
- * the full DSH Web UI and appearance/skin plugins work seamlessly.
+ * requests are projected into native DSH `SessionEvent`s and live frames.
+ *
+ * Background-task & parallel-tool resilience:
+ * - `TurnStreamController` enforces DSH v4 step/tool invariants under arbitrary
+ *   parallel or interleaved tool calls (deferring post-commit chunks until all
+ *   advertised tools in the current step settle, then draining into step + 1).
+ * - Persistent session-lifetime `onSessionUpdate` subscription automatically
+ *   captures unsolicited post-turn background task / subagent / timer wakeups.
+ * - `ingestExternalUpdates()` appends external `agy` updates directly onto a
+ *   live idle DSH session so open browser tabs update in real time over SSE.
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -49,6 +57,7 @@ import type {
 import { AGY_PROVIDER_ID, type AgyLlmAdapter } from './agy-llm-adapter.js'
 import { AssistantStreamAttempt } from './assistant-stream.js'
 import type { SessionBindingStore } from './bindings.js'
+import { appendUpdatesToSession, type LiveSessionIngestor } from './history-sync.js'
 import { AgyInbox, type InboxProjectionState } from './inbox.js'
 
 export interface AgyAgentProjections {
@@ -60,13 +69,18 @@ export interface AgyAgentDeps {
   readonly client: AgyAcpClient
   readonly llmAdapter: AgyLlmAdapter
   readonly bindings: SessionBindingStore
-  readonly onModelsDiscovered: (models: readonly { modelId: string; name: string; description?: string }[], currentModelId?: string) => void
+  readonly onModelsDiscovered: (
+    models: readonly { modelId: string; name: string; description?: string }[],
+    currentModelId?: string,
+  ) => void
 }
 
 type Phase =
   | { kind: 'idle'; lastTurn: number }
   | { kind: 'maintenance'; abort: AbortController; lastTurn: number; wakeRequested: boolean }
   | { kind: 'running'; abort: AbortController; turn: number; step: number; wakeRequested: boolean }
+
+const BACKGROUND_QUIESCENCE_MS = 2000
 
 function abortedCancelCause(signal: AbortSignal): AgentCancelCause | undefined {
   if (!signal.aborted) return undefined
@@ -156,6 +170,21 @@ function pickPermissionOption(
     : { outcome: 'cancelled' }
 }
 
+function isSubstantiveUpdate(update: AcpSessionUpdate): boolean {
+  switch (update.sessionUpdate) {
+    case 'agent_thought_chunk':
+    case 'agent_message_chunk': {
+      const content = update.content as { text?: unknown } | undefined
+      return typeof content?.text === 'string' && content.text.length > 0
+    }
+    case 'tool_call':
+    case 'tool_call_update':
+      return true
+    default:
+      return false
+  }
+}
+
 /**
  * Manages live DSH streaming blocks (`reasoning` / `text` / `tool-call`)
  * within a single step of an `agy acp` turn.
@@ -189,7 +218,7 @@ class StepStreamState {
   }
 
   pushText(text: string): void {
-    if (text.length === 0) return
+    if (text.length === 0 || this.attempt.ended) return
     this.ensureStarted()
     if (this.openBlock !== undefined && this.openBlock.type !== 'text') {
       this.closeOpenBlock()
@@ -204,7 +233,7 @@ class StepStreamState {
   }
 
   pushReasoning(text: string): void {
-    if (text.length === 0) return
+    if (text.length === 0 || this.attempt.ended) return
     this.ensureStarted()
     if (this.openBlock !== undefined && this.openBlock.type !== 'reasoning') {
       this.closeOpenBlock()
@@ -219,6 +248,7 @@ class StepStreamState {
   }
 
   pushToolCall(callId: ToolCallId, name: string, argsJson: string): void {
+    if (this.attempt.ended) return
     this.ensureStarted()
     this.closeOpenBlock()
     const index = this.nextBlockIndex++
@@ -302,7 +332,309 @@ class StepStreamState {
   }
 }
 
-export class AgyAcpAgent implements Agent {
+interface TrackedToolCall {
+  readonly callId: ToolCallId
+  readonly name: string
+  readonly argsJson: string
+  announced: boolean
+  settled: boolean
+}
+
+/**
+ * Deterministic per-turn DSH v4 event & streaming state machine.
+ *
+ * Enforces all DSH v4 invariants regardless of how `agy acp` interleaves
+ * parallel tool calls, background task pauses, or streaming text/thought chunks:
+ * 1. `assistant/message` advertising `tool-call` blocks ALWAYS commits BEFORE
+ *    matching `tool/call` and `tool/result` events.
+ * 2. Once a step's `assistant/message` commits, any new `tool_call`, thought,
+ *    or text arriving while sibling tool calls are still in-flight is queued
+ *    in `deferredUpdates` until all advertised tools in that step settle and
+ *    `step/end` closes — then drained cleanly into `step + 1`.
+ * 3. `finish()` / `interrupt()` / `fail()` always settle every advertised tool
+ *    call before closing `step/end`.
+ */
+class TurnStreamController {
+  private currentStep: number
+  private stepOpen: boolean
+  private streamState: StepStreamState | undefined
+  private readonly stepCalls = new Map<string, TrackedToolCall>()
+  private readonly deferredUpdates: AcpSessionUpdate[] = []
+
+  constructor(
+    private readonly session: Session,
+    private readonly turn: number,
+    private readonly modelId: string,
+    private readonly nextAttempt: () => number,
+    private readonly nextRevision: () => number,
+    private readonly emitFrame: (frame: AssistantStreamFrame) => void,
+    private readonly onStepChanged: (step: number) => void,
+    initialStep = 0,
+  ) {
+    this.currentStep = initialStep
+    this.stepOpen = initialStep > 0
+    if (this.stepOpen) {
+      this.streamState = this.createStream(initialStep)
+    }
+  }
+
+  get hasPendingTools(): boolean {
+    for (const entry of this.stepCalls.values()) {
+      if (!entry.settled) return true
+    }
+    return false
+  }
+
+  private createStream(step: number): StepStreamState {
+    return new StepStreamState(
+      this.session.id,
+      this.nextAttempt(),
+      this.nextRevision,
+      this.turn,
+      step,
+      this.emitFrame,
+    )
+  }
+
+  private ensureStepOpen(): void {
+    if (this.stepOpen) return
+    this.currentStep += 1
+    this.onStepChanged(this.currentStep)
+    this.session.append('step/start', { turn: this.turn, step: this.currentStep })
+    this.stepOpen = true
+    this.stepCalls.clear()
+    this.streamState = this.createStream(this.currentStep)
+  }
+
+  private closeStep(): void {
+    if (!this.stepOpen) return
+    this.stepOpen = false
+    this.stepCalls.clear()
+    this.streamState = undefined
+    this.session.append('step/end', { turn: this.turn, step: this.currentStep })
+  }
+
+  private resolveUnsettledStepCalls(reasonText: string): void {
+    for (const entry of this.stepCalls.values()) {
+      if (entry.settled) continue
+      if (!entry.announced) {
+        entry.announced = true
+        this.session.append('tool/call', {
+          turn: this.turn,
+          step: this.currentStep,
+          callId: entry.callId,
+          name: entry.name,
+          arguments: entry.argsJson,
+        })
+      }
+      entry.settled = true
+      this.session.append('tool/result', {
+        turn: this.turn,
+        step: this.currentStep,
+        message: createToolResultMessage({
+          callId: entry.callId,
+          content: [{ type: 'text', text: reasonText }],
+          isError: true,
+        }),
+      }, { surfaceOp: 'append' })
+    }
+  }
+
+  private drainDeferred(): void {
+    if (this.deferredUpdates.length === 0) return
+    const batch = this.deferredUpdates.splice(0, this.deferredUpdates.length)
+    for (const queued of batch) {
+      this.handleUpdate(queued)
+    }
+  }
+
+  handleUpdate(update: AcpSessionUpdate): void {
+    switch (update.sessionUpdate) {
+      case 'agent_thought_chunk':
+      case 'agent_message_chunk': {
+        const content = update.content as { text?: unknown } | undefined
+        const text = typeof content?.text === 'string' ? content.text : undefined
+        if (text === undefined || text.length === 0) return
+
+        // If this step already committed its assistant/message (waiting on tool results), defer until step closes.
+        if (this.stepOpen && this.streamState?.attempt.ended) {
+          if (this.hasPendingTools) {
+            this.deferredUpdates.push(update)
+            return
+          }
+          this.closeStep()
+        }
+        this.ensureStepOpen()
+        if (update.sessionUpdate === 'agent_thought_chunk') {
+          this.streamState?.pushReasoning(text)
+        } else {
+          this.streamState?.pushText(text)
+        }
+        break
+      }
+
+      case 'tool_call': {
+        const tc = update as AcpToolCallUpdate
+        // If this step's assistant/message already committed, defer new tool calls to the next step.
+        if (this.stepOpen && this.streamState?.attempt.ended) {
+          if (this.stepCalls.has(tc.toolCallId)) {
+            // Update for an already-tracked call in this step; handle below if completed.
+            if (tc.status === 'completed' || tc.status === 'failed') {
+              this.settleToolCall(tc)
+            }
+            return
+          }
+          if (this.hasPendingTools) {
+            this.deferredUpdates.push(update)
+            return
+          }
+          this.closeStep()
+        }
+        this.ensureStepOpen()
+        const callId = brandString<ToolCallId>(tc.toolCallId)
+        const toolName = tc.name ?? tc.title ?? 'tool'
+        const argsJson = formatToolArgs(tc)
+        if (!this.stepCalls.has(tc.toolCallId)) {
+          this.stepCalls.set(tc.toolCallId, {
+            callId,
+            name: toolName,
+            argsJson,
+            announced: false,
+            settled: false,
+          })
+          this.streamState?.pushToolCall(callId, toolName, argsJson)
+        }
+        if (tc.status === 'completed' || tc.status === 'failed') {
+          this.settleToolCall(tc)
+        }
+        break
+      }
+
+      case 'tool_call_update': {
+        const tc = update as AcpToolCallUpdate
+        if (tc.status !== 'completed' && tc.status !== 'failed') return
+        if (!this.stepCalls.has(tc.toolCallId)) {
+          // Completion arrived for a call that was deferred or never sent an initial `tool_call`.
+          if (this.stepOpen && this.streamState?.attempt.ended && this.hasPendingTools) {
+            this.deferredUpdates.push(update)
+            return
+          }
+          if (this.stepOpen && this.streamState?.attempt.ended) {
+            this.closeStep()
+          }
+          this.ensureStepOpen()
+          const callId = brandString<ToolCallId>(tc.toolCallId)
+          const toolName = tc.name ?? tc.title ?? 'tool'
+          const argsJson = formatToolArgs(tc)
+          this.stepCalls.set(tc.toolCallId, {
+            callId,
+            name: toolName,
+            argsJson,
+            announced: false,
+            settled: false,
+          })
+          this.streamState?.pushToolCall(callId, toolName, argsJson)
+        }
+        this.settleToolCall(tc)
+        break
+      }
+
+      default:
+        break
+    }
+  }
+
+  private settleToolCall(tc: AcpToolCallUpdate): void {
+    const info = this.stepCalls.get(tc.toolCallId)
+    if (info === undefined || info.settled) return
+
+    // V4 format invariant: assistant/message advertising tool-call blocks commits BEFORE tool/call & tool/result.
+    if (this.streamState !== undefined && !this.streamState.attempt.ended && this.streamState.hasContent) {
+      this.streamState.commit(this.session, this.modelId, 'tool-calls')
+    }
+
+    if (!info.announced) {
+      info.announced = true
+      this.session.append('tool/call', {
+        turn: this.turn,
+        step: this.currentStep,
+        callId: info.callId,
+        name: info.name,
+        arguments: info.argsJson,
+      })
+    }
+
+    info.settled = true
+    const isError = tc.status === 'failed'
+    const outputText = extractToolOutputText(tc)
+    this.session.append('tool/result', {
+      turn: this.turn,
+      step: this.currentStep,
+      message: createToolResultMessage({
+        callId: info.callId,
+        content: [{ type: 'text', text: outputText }],
+        isError,
+      }),
+    }, { surfaceOp: 'append' })
+
+    if (!this.hasPendingTools) {
+      this.closeStep()
+      this.drainDeferred()
+    }
+  }
+
+  finish(usage?: TokenUsage): void {
+    // If any tools were advertised without explicit completion before turn end, settle them cleanly.
+    if (this.stepOpen) {
+      const hasUnsettled = this.hasPendingTools
+      if (this.streamState !== undefined && !this.streamState.attempt.ended) {
+        this.streamState.commit(this.session, this.modelId, hasUnsettled ? 'tool-calls' : 'stop', usage)
+      }
+      if (hasUnsettled) {
+        this.resolveUnsettledStepCalls('Tool call finished without explicit output.')
+      }
+      this.closeStep()
+    }
+    if (this.deferredUpdates.length > 0) {
+      this.drainDeferred()
+      this.finish(usage)
+    }
+  }
+
+  interrupt(reasonText: string): void {
+    this.deferredUpdates.length = 0
+    if (!this.stepOpen) return
+    if (this.streamState !== undefined && !this.streamState.attempt.ended) {
+      try {
+        this.streamState.commit(this.session, this.modelId, 'interrupted')
+      } catch {
+        this.streamState.abandon()
+      }
+    } else if (this.hasPendingTools) {
+      this.resolveUnsettledStepCalls(reasonText)
+    }
+    this.closeStep()
+  }
+
+  fail(reasonText: string): void {
+    this.deferredUpdates.length = 0
+    if (!this.stepOpen) return
+    if (this.streamState !== undefined && !this.streamState.attempt.ended) {
+      this.streamState.abandon()
+    } else if (this.hasPendingTools) {
+      this.resolveUnsettledStepCalls(reasonText)
+    }
+    this.closeStep()
+  }
+}
+
+interface BackgroundTurnState {
+  readonly turn: number
+  readonly controller: TurnStreamController
+  quiescenceTimer: ReturnType<typeof setTimeout> | undefined
+}
+
+export class AgyAcpAgent implements Agent, LiveSessionIngestor {
   readonly model: AgentModel
   readonly inbox: AgyInbox
   readonly scope: Scope
@@ -317,6 +649,15 @@ export class AgyAcpAgent implements Agent {
   private agySessionId: string | undefined
   private activeModelId: string | undefined
   private lastKnownTitle: string | undefined
+
+  private boundAcpSessionId: string | undefined
+  private unsubscribeAcpUpdates: (() => void) | undefined
+  private unsubscribeAcpPermissions: (() => void) | undefined
+
+  /** Active foreground `session/prompt` turn stream controller & signal. */
+  private activeTurn: { readonly controller: TurnStreamController; readonly signal: AbortSignal } | undefined
+  /** Synthetic turn capturing unsolicited post-turn background task / timer wakeups. */
+  private backgroundTurn: BackgroundTurnState | undefined
 
   constructor(
     private readonly hostCtx: Context,
@@ -342,7 +683,42 @@ export class AgyAcpAgent implements Agent {
   }
 
   get status(): AgentStatus {
-    return this.phase.kind === 'idle' || this.phase.kind === 'maintenance' ? 'idle' : 'running'
+    return this.phase.kind === 'running' || this.backgroundTurn !== undefined ? 'running' : 'idle'
+  }
+
+  /** Clean up persistent ACP listeners & any open background turn on agent disposal. */
+  disposeAcpListeners(): void {
+    this.closeBackgroundTurn({ kind: 'aborted', reason: { kind: 'disposed' } })
+    this.unsubscribeAcpUpdates?.()
+    this.unsubscribeAcpUpdates = undefined
+    this.unsubscribeAcpPermissions?.()
+    this.unsubscribeAcpPermissions = undefined
+    this.boundAcpSessionId = undefined
+  }
+
+  /**
+   * Append externally produced `agy` updates (e.g. from `agy` CLI/IDE or
+   * external background tasks) directly onto this live idle DSH session so
+   * open browser tabs stream them immediately over SSE without reload.
+   */
+  async ingestExternalUpdates(
+    updates: readonly AcpSessionUpdate[],
+    modelId: string,
+    title?: string,
+  ): Promise<boolean> {
+    if (this.phase.kind !== 'idle' || this.backgroundTurn !== undefined) {
+      return false
+    }
+    return await this.runMaintenance(async () => {
+      const changed = appendUpdatesToSession(this.session, updates, modelId, title)
+      if (changed) {
+        const boundary = this.hostCtx.agents.turnBoundaryOf(this.session)
+        if (this.phase.kind === 'maintenance') {
+          this.phase.lastTurn = Math.max(this.phase.lastTurn, boundary.lastTurn)
+        }
+      }
+      return changed
+    })
   }
 
   private setPhase(next: Phase): void {
@@ -377,6 +753,9 @@ export class AgyAcpAgent implements Agent {
     try {
       if (!options.keepInbox) this.inbox.clear()
     } finally {
+      if (this.backgroundTurn !== undefined) {
+        this.closeBackgroundTurn({ kind: 'aborted', reason: cause })
+      }
       if (this.phase.kind !== 'idle') {
         if (!options.keepInbox) this.phase.wakeRequested = false
         this.phase.abort.abort(cause)
@@ -389,6 +768,7 @@ export class AgyAcpAgent implements Agent {
 
   runMaintenance<T>(job: (signal: AbortSignal) => Promise<T>): Promise<T> {
     if (this.phase.kind !== 'idle') throw new Error(`agent "${this.id}" already has active work`)
+    this.closeBackgroundTurn({ kind: 'completed' })
     const done = Promise.withResolvers<void>()
     const maintenance: Phase = {
       kind: 'maintenance',
@@ -426,6 +806,9 @@ export class AgyAcpAgent implements Agent {
       }
       return
     }
+    // Close any open background wakeup turn cleanly before starting the user's turn.
+    this.closeBackgroundTurn({ kind: 'completed' })
+
     const driver = Promise.withResolvers<void>()
     this.activityDone = driver.promise
     this.setPhase({
@@ -459,10 +842,134 @@ export class AgyAcpAgent implements Agent {
     }
   }
 
+  /** Attach session-lifetime persistent ACP update and permission listeners. */
+  private bindAcpListeners(agySessionId: string): void {
+    if (this.boundAcpSessionId === agySessionId) return
+    this.unsubscribeAcpUpdates?.()
+    this.unsubscribeAcpPermissions?.()
+    this.boundAcpSessionId = agySessionId
+
+    this.unsubscribeAcpPermissions = this.deps.client.setPermissionHandler(
+      agySessionId,
+      params => this.handlePermissionRequest(params),
+    )
+
+    this.unsubscribeAcpUpdates = this.deps.client.onSessionUpdate(agySessionId, (update: AcpSessionUpdate) => {
+      this.handleIncomingAcpUpdate(update)
+    })
+  }
+
+  private handleIncomingAcpUpdate(update: AcpSessionUpdate): void {
+    if (this.lifetimeSignal.aborted) return
+
+    // Always handle metadata updates regardless of phase.
+    if (update.sessionUpdate === 'session_info_update') {
+      const title = typeof update.title === 'string' ? update.title : undefined
+      this.maybeUpdateTitle(title)
+      return
+    }
+    if (update.sessionUpdate === 'usage_update') {
+      if (typeof update.size === 'number' && update.size > 0) {
+        this.deps.llmAdapter.updateContextWindow(update.size)
+      }
+      return
+    }
+
+    // Active foreground turn receives updates directly.
+    if (this.activeTurn !== undefined) {
+      if (!this.activeTurn.signal.aborted) {
+        this.activeTurn.controller.handleUpdate(update)
+      }
+      return
+    }
+
+    // Idle unsolicited update (e.g. background task / subagent / scheduled wakeup).
+    if (this.phase.kind === 'idle' && isSubstantiveUpdate(update)) {
+      this.handleUnsolicitedBackgroundUpdate(update)
+    }
+  }
+
+  private handleUnsolicitedBackgroundUpdate(update: AcpSessionUpdate): void {
+    if (this.phase.kind !== 'idle') return
+    if (this.backgroundTurn === undefined) {
+      const previousStatus = this.status
+      const turn = this.phase.lastTurn + 1
+      this.session.append('turn/start', { turn })
+      this.phase.lastTurn = turn
+      const modelId = this.activeModelId ?? this.model.current()?.model ?? this.deps.llmAdapter.getDefaultModelId()
+      const controller = new TurnStreamController(
+        this.session,
+        turn,
+        modelId,
+        () => ++this.assistantAttemptCounter,
+        () => ++this.assistantStreamRevision,
+        (frame) => { this.dispatch.emit('agent/assistant-stream', { frame }) },
+        () => {},
+      )
+      this.backgroundTurn = { turn, controller, quiescenceTimer: undefined }
+      if (this.status !== previousStatus) {
+        this.dispatch.emit('agent/status', { status: this.status })
+      }
+    }
+
+    this.backgroundTurn.controller.handleUpdate(update)
+    this.scheduleBackgroundQuiescence()
+  }
+
+  private scheduleBackgroundQuiescence(): void {
+    const bg = this.backgroundTurn
+    if (bg === undefined) return
+    if (bg.quiescenceTimer !== undefined) {
+      clearTimeout(bg.quiescenceTimer)
+      bg.quiescenceTimer = undefined
+    }
+    if (bg.controller.hasPendingTools) return
+    bg.quiescenceTimer = setTimeout(() => {
+      if (this.backgroundTurn === bg && !bg.controller.hasPendingTools) {
+        this.closeBackgroundTurn({ kind: 'completed' })
+      }
+    }, BACKGROUND_QUIESCENCE_MS)
+    bg.quiescenceTimer.unref()
+  }
+
+  private closeBackgroundTurn(reason: TurnEndReason): void {
+    const bg = this.backgroundTurn
+    if (bg === undefined) return
+    if (bg.quiescenceTimer !== undefined) {
+      clearTimeout(bg.quiescenceTimer)
+      bg.quiescenceTimer = undefined
+    }
+    const previousStatus = this.status
+    this.backgroundTurn = undefined
+    try {
+      if (reason.kind === 'completed') {
+        bg.controller.finish()
+      } else {
+        bg.controller.interrupt('Background turn interrupted.')
+      }
+      this.session.append('turn/end', { turn: bg.turn, reason })
+      this.touchBindingTimestamp()
+    } catch (error: unknown) {
+      this.hostCtx.logger.warn(`[agy-acp] failed to close background turn for "${this.id}": ${errorChain(error)}`)
+    } finally {
+      if (this.status !== previousStatus) {
+        this.dispatch.emit('agent/status', { status: this.status })
+      }
+    }
+  }
+
+  private touchBindingTimestamp(): void {
+    if (this.agySessionId === undefined) return
+    this.deps.bindings.set(this.id, {
+      agySessionId: this.agySessionId,
+      cwd: this.session.header.cwd ?? process.cwd(),
+      updatedAt: Date.now(),
+    })
+  }
+
   private async ensureAcpSession(signal: AbortSignal): Promise<string> {
     const cwd = this.session.header.cwd ?? process.cwd()
     if (this.agySessionId !== undefined) {
-      // Ensure the ACP server is alive and knows this session (handles restarts cleanly).
       try {
         const resumed = await this.deps.client.resumeSession(this.agySessionId, cwd, [])
         signal.throwIfAborted()
@@ -473,6 +980,7 @@ export class AgyAcpAgent implements Agent {
         if (resumed.models?.currentModelId !== undefined) {
           this.activeModelId = resumed.models.currentModelId
         }
+        this.bindAcpListeners(this.agySessionId)
         return this.agySessionId
       } catch (error: unknown) {
         if (signal.aborted) throw error
@@ -497,6 +1005,7 @@ export class AgyAcpAgent implements Agent {
     if (created.models?.currentModelId !== undefined) {
       this.activeModelId = created.models.currentModelId
     }
+    this.bindAcpListeners(created.sessionId)
     return created.sessionId
   }
 
@@ -554,7 +1063,6 @@ export class AgyAcpAgent implements Agent {
     if (normalized.length === 0 || normalized === this.lastKnownTitle) return
     this.lastKnownTitle = normalized
     try {
-      // Preserve explicit user renames and cite the first human user/message seq per V4 format rules.
       const events = this.session.snapshotEvents()
       let firstHumanUserSeq: SessionSeq | undefined
       for (const event of events) {
@@ -582,14 +1090,12 @@ export class AgyAcpAgent implements Agent {
     }
   }
 
-  private async handlePermissionRequest(
-    params: AcpPermissionRequestParams,
-    signal: AbortSignal,
-  ): Promise<AcpPermissionOutcome> {
+  private async handlePermissionRequest(params: AcpPermissionRequestParams): Promise<AcpPermissionOutcome> {
     const approval = this.hostCtx.get('approval')
     if (approval === undefined) {
       return { outcome: 'cancelled' }
     }
+    const signal = this.activeTurn?.signal ?? this.lifetimeSignal
     const toolName = params.toolCall?.name ?? params.toolCall?.title ?? 'agy_tool'
     const callId = params.toolCall?.toolCallId !== undefined
       ? brandString<ToolCallId>(params.toolCall.toolCallId)
@@ -624,70 +1130,7 @@ export class AgyAcpAgent implements Agent {
     phase.turn = turn
 
     let turnEnds: TurnEndReason = { kind: 'completed' }
-    let currentStep = 0
-    let stepOpen = false
-    let streamState: StepStreamState | undefined
-
-    const openStep = (): number => {
-      currentStep += 1
-      phase.step = currentStep
-      this.session.append('step/start', { turn, step: currentStep })
-      stepOpen = true
-      return currentStep
-    }
-
-    const closeStep = (): void => {
-      if (!stepOpen) return
-      stepOpen = false
-      this.session.append('step/end', { turn, step: currentStep })
-    }
-
-    const createStepStream = (step: number): StepStreamState => new StepStreamState(
-      this.session.id,
-      ++this.assistantAttemptCounter,
-      () => ++this.assistantStreamRevision,
-      turn,
-      step,
-      (frame) => { this.dispatch.emit('agent/assistant-stream', { frame }) },
-    )
-
-    let unsubscribeUpdates: (() => void) | undefined
-    let unsubscribePermissions: (() => void) | undefined
-
-    const recordedCalls = new Map<string, {
-      callId: ToolCallId
-      name: string
-      argsJson: string
-      step: number
-      announced: boolean
-      settled: boolean
-    }>()
-
-    const resolveDanglingToolCalls = (reasonText: string): void => {
-      for (const entry of recordedCalls.values()) {
-        if (entry.step !== currentStep || entry.settled) continue
-        if (!entry.announced) {
-          entry.announced = true
-          this.session.append('tool/call', {
-            turn,
-            step: entry.step,
-            callId: entry.callId,
-            name: entry.name,
-            arguments: entry.argsJson,
-          })
-        }
-        entry.settled = true
-        this.session.append('tool/result', {
-          turn,
-          step: entry.step,
-          message: createToolResultMessage({
-            callId: entry.callId,
-            content: [{ type: 'text', text: reasonText }],
-            isError: true,
-          }),
-        }, { surfaceOp: 'append' })
-      }
-    }
+    let controller: TurnStreamController | undefined
 
     try {
       const claimed = this.inbox.claim('next-turn', turn)
@@ -696,7 +1139,8 @@ export class AgyAcpAgent implements Agent {
         return false
       }
 
-      const step = openStep()
+      phase.step = 1
+      this.session.append('step/start', { turn, step: 1 })
       for (const message of claimed) {
         this.session.append('user/message', message, { surfaceOp: 'append' })
       }
@@ -705,7 +1149,7 @@ export class AgyAcpAgent implements Agent {
       const promptBlocks = await this.buildAcpPrompt(claimed)
       signal.throwIfAborted()
       if (promptBlocks.length === 0) {
-        closeStep()
+        this.session.append('step/end', { turn, step: 1 })
         turnEnds = { kind: 'completed' }
         return false
       }
@@ -714,171 +1158,32 @@ export class AgyAcpAgent implements Agent {
       const modelId = await this.syncSelectedModel(agySessionId)
       signal.throwIfAborted()
 
-      streamState = createStepStream(step)
-
-      unsubscribePermissions = this.deps.client.setPermissionHandler(
-        agySessionId,
-        params => this.handlePermissionRequest(params, signal),
+      controller = new TurnStreamController(
+        this.session,
+        turn,
+        modelId,
+        () => ++this.assistantAttemptCounter,
+        () => ++this.assistantStreamRevision,
+        (frame) => { this.dispatch.emit('agent/assistant-stream', { frame }) },
+        (step) => { phase.step = step },
+        1,
       )
-
-      unsubscribeUpdates = this.deps.client.onSessionUpdate(agySessionId, (update: AcpSessionUpdate) => {
-        if (signal.aborted) return
-        switch (update.sessionUpdate) {
-          case 'agent_thought_chunk': {
-            const content = update.content as { text?: unknown } | undefined
-            const text = typeof content?.text === 'string' ? content.text : undefined
-            if (text !== undefined && text.length > 0) {
-              if (!stepOpen) {
-                const nextStep = openStep()
-                streamState = createStepStream(nextStep)
-              }
-              streamState?.pushReasoning(text)
-            }
-            break
-          }
-          case 'agent_message_chunk': {
-            const content = update.content as { text?: unknown } | undefined
-            const text = typeof content?.text === 'string' ? content.text : undefined
-            if (text !== undefined && text.length > 0) {
-              if (!stepOpen) {
-                const nextStep = openStep()
-                streamState = createStepStream(nextStep)
-              }
-              streamState?.pushText(text)
-            }
-            break
-          }
-          case 'tool_call': {
-            const tc = update as AcpToolCallUpdate
-            if (!stepOpen) {
-              const nextStep = openStep()
-              streamState = createStepStream(nextStep)
-            }
-            const callId = brandString<ToolCallId>(tc.toolCallId)
-            const toolName = tc.name ?? tc.title ?? 'tool'
-            const argsJson = formatToolArgs(tc)
-            if (!recordedCalls.has(tc.toolCallId)) {
-              recordedCalls.set(tc.toolCallId, {
-                callId,
-                name: toolName,
-                argsJson,
-                step: currentStep,
-                announced: false,
-                settled: false,
-              })
-              streamState?.pushToolCall(callId, toolName, argsJson)
-            }
-            break
-          }
-          case 'tool_call_update': {
-            const tc = update as AcpToolCallUpdate
-            if (tc.status !== 'completed' && tc.status !== 'failed') break
-            const callId = brandString<ToolCallId>(tc.toolCallId)
-            let info = recordedCalls.get(tc.toolCallId)
-            if (info === undefined) {
-              if (!stepOpen) {
-                const nextStep = openStep()
-                streamState = createStepStream(nextStep)
-              }
-              const toolName = tc.name ?? tc.title ?? 'tool'
-              const argsJson = formatToolArgs(tc)
-              info = {
-                callId,
-                name: toolName,
-                argsJson,
-                step: currentStep,
-                announced: false,
-                settled: false,
-              }
-              recordedCalls.set(tc.toolCallId, info)
-              streamState?.pushToolCall(callId, toolName, argsJson)
-            }
-            if (info.settled) break
-
-            // V4 format invariant: assistant/message advertising tool-call blocks
-            // MUST commit BEFORE tool/call and tool/result.
-            if (streamState !== undefined && !streamState.attempt.ended && streamState.hasContent) {
-              streamState.commit(this.session, modelId, 'tool-calls')
-            }
-
-            if (!info.announced) {
-              info.announced = true
-              this.session.append('tool/call', {
-                turn,
-                step: info.step,
-                callId: info.callId,
-                name: info.name,
-                arguments: info.argsJson,
-              })
-            }
-
-            info.settled = true
-            const isError = tc.status === 'failed'
-            const outputText = extractToolOutputText(tc)
-            this.session.append('tool/result', {
-              turn,
-              step: info.step,
-              message: createToolResultMessage({
-                callId: info.callId,
-                content: [{ type: 'text', text: outputText }],
-                isError,
-              }),
-            }, { surfaceOp: 'append' })
-
-            // If all tool calls recorded in this step are settled, close this step so subsequent output opens a fresh step.
-            const allSettled = [...recordedCalls.values()]
-              .filter(entry => entry.step === currentStep)
-              .every(entry => entry.settled)
-            if (allSettled) {
-              closeStep()
-              streamState = undefined
-            }
-            break
-          }
-          case 'session_info_update': {
-            const title = typeof update.title === 'string' ? update.title : undefined
-            this.maybeUpdateTitle(title)
-            break
-          }
-          case 'usage_update': {
-            if (typeof update.size === 'number' && update.size > 0) {
-              this.deps.llmAdapter.updateContextWindow(update.size)
-            }
-            break
-          }
-          default:
-            break
-        }
-      })
+      this.activeTurn = { controller, signal }
 
       const result = await this.deps.client.prompt(agySessionId, promptBlocks, signal)
       signal.throwIfAborted()
 
-      const usage = mapAcpUsage(result.usage)
-      const hasUnsettledStepTools = [...recordedCalls.values()]
-        .some(entry => entry.step === currentStep && !entry.settled)
-      if (streamState !== undefined && !streamState.attempt.ended) {
-        streamState.commit(this.session, modelId, hasUnsettledStepTools ? 'tool-calls' : 'stop', usage)
-      }
-      if (hasUnsettledStepTools) {
-        resolveDanglingToolCalls('Tool call completed without explicit output.')
-      }
-      closeStep()
+      controller.finish(mapAcpUsage(result.usage))
       turnEnds = result.stopReason === 'max_tokens' ? { kind: 'max-tokens' } : { kind: 'completed' }
+      this.touchBindingTimestamp()
     } catch (error: unknown) {
       const cause = abortedCancelCause(signal)
-      const modelId = this.activeModelId ?? this.model.current()?.model ?? this.deps.llmAdapter.getDefaultModelId()
       if (cause !== undefined) {
-        if (streamState !== undefined && !streamState.attempt.ended) {
-          try {
-            streamState.commit(this.session, modelId, 'interrupted')
-          } catch {
-            streamState.abandon()
-          }
-        } else if (streamState?.attempt.ended) {
-          resolveDanglingToolCalls('Cancelled.')
+        if (controller !== undefined) {
+          controller.interrupt('Cancelled.')
+        } else if (phase.step === 1) {
+          this.session.append('step/end', { turn, step: 1 })
         }
-        closeStep()
         turnEnds = { kind: 'aborted', reason: cause }
         try {
           this.inbox.returnClaims()
@@ -887,12 +1192,11 @@ export class AgyAcpAgent implements Agent {
         }
         throw error
       }
-      if (streamState?.attempt.ended) {
-        resolveDanglingToolCalls('Aborted due to error.')
-      } else {
-        streamState?.abandon()
+      if (controller !== undefined) {
+        controller.fail('Aborted due to error.')
+      } else if (phase.step === 1) {
+        this.session.append('step/end', { turn, step: 1 })
       }
-      closeStep()
       turnEnds = {
         kind: 'error',
         error: { message: errorChain(error), code: 'UNKNOWN' },
@@ -904,8 +1208,7 @@ export class AgyAcpAgent implements Agent {
       }
       this.throwError(error)
     } finally {
-      unsubscribeUpdates?.()
-      unsubscribePermissions?.()
+      this.activeTurn = undefined
       try {
         this.session.append('turn/end', { turn, reason: turnEnds })
       } catch (error: unknown) {

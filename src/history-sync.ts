@@ -1,18 +1,22 @@
 /**
- * Synchronizes existing Google Antigravity (`agy acp`) conversations into
- * DeepSeek Harness's native session persistence, projection cache (for instant
- * sidebar titles), and workspace sidebar.
+ * Unified, append-only synchronization between Google Antigravity (`agy acp`)
+ * conversations and DeepSeek Harness sessions.
  *
- * Uses `session/list` to discover historical `agy` sessions, replays their
- * history via `session/load` into canonical DSH `SessionEvent`s, persists them
- * through DSH's `SessionPersistence`, warms `SessionProjectionCache` so titles
- * show immediately without clicking into each session, refreshes stale cold
- * sessions when `agy` updates them externally, and attaches them to their
- * matching `WorkspaceRegistry` workspace.
+ * Key guarantees:
+ * - Strictly append-only: never deletes or rewrites existing `.v4.jsonl.zstd`
+ *   logs. New turns or background-task continuations are folded cleanly onto
+ *   either cold persisted sessions OR live idle sessions in DSH (streaming live
+ *   to open browser tabs over SSE without refreshing!).
+ * - Content-addressed deduplication: matches the already-recorded prefix in
+ *   DSH's `Session` log (user messages, tool call IDs, assistant replies), so
+ *   re-syncs are 100% idempotent even when turns alternate between DSH Web and
+ *   external `agy` CLI/IDE or background tasks.
+ * - Instant sidebar titles: always warms `SessionProjectionCache` immediately
+ *   after creating or updating a cold session.
  */
 
-import { existsSync, rmSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { existsSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import {
@@ -24,7 +28,14 @@ import {
   type ContentBlock,
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, SessionLogOffset, type SessionId, type SessionSeq } from '@deepseek-ai/dsh-session'
+import {
+  SESSION_FORMAT_VERSION,
+  Session,
+  SessionLogOffset,
+  type SessionEvent,
+  type SessionId,
+  type SessionSeq,
+} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-projection-cache'
 import { SessionTitleProviderId, truncateTitleUtf8 } from '@deepseek-ai/dsh-session-title'
 import type {} from '@deepseek-ai/dsh-workspace'
@@ -38,10 +49,19 @@ import type {
 import { AGY_PROVIDER_ID } from './agy-llm-adapter.js'
 import type { SessionBindingStore } from './bindings.js'
 
+export interface LiveSessionIngestor {
+  ingestExternalUpdates(
+    updates: readonly AcpSessionUpdate[],
+    modelId: string,
+    title?: string,
+  ): Promise<boolean>
+}
+
 export interface HistorySyncOptions {
   readonly client: AgyAcpClient
   readonly bindings: SessionBindingStore
   readonly limit: number
+  readonly getLiveIngestor?: (sessionId: SessionId) => LiveSessionIngestor | undefined
   readonly onModelsDiscovered: (models: readonly AcpModelInfo[], currentModelId?: string) => void
 }
 
@@ -51,6 +71,10 @@ export interface HistorySyncResult {
   readonly refreshed: number
   readonly skipped: number
   readonly modelsDiscovered: boolean
+}
+
+function hashText(text: string): string {
+  return createHash('sha256').update(text.trim()).digest('hex').slice(0, 16)
 }
 
 function formatArgs(update: AcpToolCallUpdate): string {
@@ -108,38 +132,248 @@ function synthesizeStream(blocks: readonly ContentBlock[], finishKind: 'stop' | 
   return records
 }
 
+/** Normalized logical item derived from a stream of ACP `session/load` updates. */
+type ReplayItem =
+  | { readonly kind: 'user'; readonly text: string; readonly fp: string }
+  | { readonly kind: 'thought'; readonly text: string; readonly fp: string }
+  | { readonly kind: 'text'; readonly text: string; readonly fp: string }
+  | {
+    readonly kind: 'tool'
+    readonly callId: ToolCallId
+    readonly name: string
+    readonly argsJson: string
+    readonly output: string
+    readonly isError: boolean
+    readonly fp: string
+  }
+
 /**
- * Convert an ordered list of ACP `session/load` replay updates into canonical
- * DSH `SessionEvent`s on an independent `Session` instance.
- *
- * Batches consecutive tool calls without intervening thought/text into a single
- * step to keep long histories compact and faithful to parallel tool execution.
- *
- * @returns true when at least one message or tool call was recorded.
+ * Group raw ACP `session/load` updates into canonical logical items (merging
+ * adjacent text/thought chunks and folding `tool_call` + `tool_call_update`).
  */
-export function replayUpdatesToSession(
+export function normalizeReplayUpdates(updates: readonly AcpSessionUpdate[]): ReplayItem[] {
+  const items: ReplayItem[] = []
+  let userBuf = ''
+  let thoughtBuf = ''
+  let textBuf = ''
+  const toolIndexById = new Map<string, number>()
+
+  const flushUser = (): void => {
+    if (userBuf.length === 0) return
+    const text = userBuf
+    userBuf = ''
+    items.push({ kind: 'user', text, fp: `u:${hashText(text)}` })
+  }
+
+  const flushThought = (): void => {
+    if (thoughtBuf.length === 0) return
+    const text = thoughtBuf
+    thoughtBuf = ''
+    items.push({ kind: 'thought', text, fp: `r:${hashText(text)}` })
+  }
+
+  const flushText = (): void => {
+    if (textBuf.length === 0) return
+    const text = textBuf
+    textBuf = ''
+    items.push({ kind: 'text', text, fp: `a:${hashText(text)}` })
+  }
+
+  for (const update of updates) {
+    switch (update.sessionUpdate) {
+      case 'user_message_chunk': {
+        const content = update.content as { text?: unknown } | undefined
+        const text = typeof content?.text === 'string' ? content.text : ''
+        if (text.length > 0) {
+          flushThought()
+          flushText()
+          userBuf += text
+        }
+        break
+      }
+      case 'agent_thought_chunk': {
+        const content = update.content as { text?: unknown } | undefined
+        const text = typeof content?.text === 'string' ? content.text : ''
+        if (text.length > 0) {
+          flushUser()
+          flushText()
+          thoughtBuf += text
+        }
+        break
+      }
+      case 'agent_message_chunk': {
+        const content = update.content as { text?: unknown } | undefined
+        const text = typeof content?.text === 'string' ? content.text : ''
+        if (text.length > 0) {
+          flushUser()
+          flushThought()
+          textBuf += text
+        }
+        break
+      }
+      case 'tool_call':
+      case 'tool_call_update': {
+        flushUser()
+        flushThought()
+        flushText()
+        const tc = update as AcpToolCallUpdate
+        const callId = brandString<ToolCallId>(tc.toolCallId)
+        const existingIdx = toolIndexById.get(tc.toolCallId)
+        if (existingIdx !== undefined && items[existingIdx]?.kind === 'tool') {
+          const prev = items[existingIdx]
+          if (tc.status === 'completed' || tc.status === 'failed') {
+            items[existingIdx] = {
+              ...prev,
+              output: extractOutput(tc),
+              isError: tc.status === 'failed',
+            }
+          }
+        } else {
+          const idx = items.length
+          toolIndexById.set(tc.toolCallId, idx)
+          items.push({
+            kind: 'tool',
+            callId,
+            name: tc.name ?? tc.title ?? 'tool',
+            argsJson: formatArgs(tc),
+            output: tc.status === 'completed' || tc.status === 'failed' ? extractOutput(tc) : 'Completed.',
+            isError: tc.status === 'failed',
+            fp: `t:${tc.toolCallId}`,
+          })
+        }
+        break
+      }
+      default:
+        break
+    }
+  }
+
+  flushUser()
+  flushThought()
+  flushText()
+  return items
+}
+
+/**
+ * Build the set/sequence of already-recorded item fingerprints from an existing
+ * DSH `Session` log so we only append genuinely new updates.
+ */
+function collectRecordedFingerprints(events: readonly SessionEvent[]): {
+  readonly lastTurn: number
+  readonly firstHumanUserSeq: SessionSeq | undefined
+  readonly currentTitle: string | undefined
+  readonly hasUserTitle: boolean
+  readonly seenToolIds: Set<string>
+  readonly sequence: string[]
+} {
+  let lastTurn = 0
+  let firstHumanUserSeq: SessionSeq | undefined
+  let currentTitle: string | undefined
+  let hasUserTitle = false
+  const seenToolIds = new Set<string>()
+  const sequence: string[] = []
+
+  for (const event of events) {
+    if (event.type === 'turn/start') {
+      if (event.data.turn > lastTurn) lastTurn = event.data.turn
+    } else if (event.type === 'user/message' && event.data.source.kind === 'user') {
+      if (firstHumanUserSeq === undefined) firstHumanUserSeq = event.seq
+      const text = event.data.content
+        .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+        .map(b => b.text)
+        .join('')
+      if (text.trim().length > 0) sequence.push(`u:${hashText(text)}`)
+    } else if (event.type === 'assistant/message') {
+      for (const block of event.data.message.content) {
+        if (block.type === 'reasoning' && block.text.trim().length > 0) {
+          sequence.push(`r:${hashText(block.text)}`)
+        } else if (block.type === 'text' && block.text.trim().length > 0) {
+          sequence.push(`a:${hashText(block.text)}`)
+        } else if (block.type === 'tool-call') {
+          seenToolIds.add(block.id)
+          sequence.push(`t:${block.id}`)
+        }
+      }
+    } else if (event.type === 'session/title') {
+      currentTitle = event.data.title
+      if (event.data.source.kind === 'user') hasUserTitle = true
+    }
+  }
+
+  return { lastTurn, firstHumanUserSeq, currentTitle, hasUserTitle, seenToolIds, sequence }
+}
+
+/**
+ * Find the suffix of `items` not yet present in `existingEvents`.
+ *
+ * Uses ordered subsequence matching against the existing session's fingerprints
+ * (resilient to minor whitespace/formatting differences or skipped thoughts),
+ * plus exact `toolCallId` deduplication so no tool call is ever duplicated.
+ */
+function findUnrecordedItems(
+  items: readonly ReplayItem[],
+  existing: ReturnType<typeof collectRecordedFingerprints>,
+): ReplayItem[] {
+  if (existing.sequence.length === 0) return [...items]
+
+  // Walk through `items` advancing a pointer through `existing.sequence` whenever
+  // a fingerprint matches; the cut is right after the last matched item.
+  let seqCursor = 0
+  let lastMatchedItemIdx = -1
+  for (let i = 0; i < items.length && seqCursor < existing.sequence.length; i += 1) {
+    const fp = items[i].fp
+    // Look ahead up to 12 slots in `existing.sequence` to tolerate occasional
+    // non-matching synthetic/interrupted records.
+    const maxLook = Math.min(existing.sequence.length, seqCursor + 12)
+    for (let j = seqCursor; j < maxLook; j += 1) {
+      if (existing.sequence[j] === fp) {
+        seqCursor = j + 1
+        lastMatchedItemIdx = i
+        break
+      }
+    }
+  }
+
+  // Also ensure we never re-emit a tool call whose callId was already recorded.
+  const suffix = items.slice(lastMatchedItemIdx + 1)
+  return suffix.filter(item => item.kind !== 'tool' || !existing.seenToolIds.has(item.callId))
+}
+
+/**
+ * Append only the unrecorded suffix of `updates` onto a DSH `Session` (either a
+ * fresh independent session or an existing live/restored session).
+ *
+ * Strictly append-only and enforces every DSH v4 lifecycle invariant:
+ * - `turn/start` starts at `lastTurn + 1`
+ * - `request/context` occurs inside an open turn
+ * - `assistant/message` (advertising tool-call blocks) precedes `tool/call` and `tool/result`
+ * - `session/title` cites `firstHumanUserSeq` when `source.kind === 'provider'`
+ *
+ * @returns true when at least one new event was appended to `session`.
+ */
+export function appendUpdatesToSession(
   session: Session,
   updates: readonly AcpSessionUpdate[],
   modelId: string,
   title?: string,
 ): boolean {
-  let turn = 0
+  const existingEvents = session.snapshotEvents()
+  const existing = collectRecordedFingerprints(existingEvents)
+  const items = normalizeReplayUpdates(updates)
+  const unseen = findUnrecordedItems(items, existing)
+
+  let appendedAny = false
+  let turn = existing.lastTurn
   let step = 0
   let inTurn = false
   let inStep = false
-  let hasAnyContent = false
-  let contextLogged = false
-  let firstHumanUserSeq: SessionSeq | undefined
+  let contextLogged = existingEvents.some(e => e.type === 'request/context')
+  let firstHumanUserSeq = existing.firstHumanUserSeq
 
-  let pendingUserText = ''
   let pendingReasoning = ''
   let pendingText = ''
-  const pendingTools = new Map<string, {
-    callId: ToolCallId
-    name: string
-    argsJson: string
-    completed?: { output: string; isError: boolean }
-  }>()
+  const pendingTools: Extract<ReplayItem, { kind: 'tool' }>[] = []
+  const stepToolIds = new Set<string>()
 
   const ensureTurn = (): void => {
     if (inTurn) return
@@ -147,6 +381,7 @@ export function replayUpdatesToSession(
     step = 0
     inTurn = true
     session.append('turn/start', { turn })
+    appendedAny = true
   }
 
   const ensureStep = (): void => {
@@ -154,7 +389,9 @@ export function replayUpdatesToSession(
     if (inStep) return
     step += 1
     inStep = true
+    stepToolIds.clear()
     session.append('step/start', { turn, step })
+    appendedAny = true
     if (!contextLogged) {
       contextLogged = true
       session.append('request/context', {
@@ -175,8 +412,7 @@ export function replayUpdatesToSession(
       blocks.push({ type: 'text', text: pendingText })
       pendingText = ''
     }
-    const toolEntries = [...pendingTools.values()]
-    pendingTools.clear()
+    const toolEntries = pendingTools.splice(0, pendingTools.length)
     for (const tool of toolEntries) {
       blocks.push({ type: 'tool-call', id: tool.callId, name: tool.name, arguments: tool.argsJson })
     }
@@ -193,7 +429,7 @@ export function replayUpdatesToSession(
         }),
         stream: synthesizeStream(blocks, finishKind),
       }, { surfaceOp: 'append' })
-      hasAnyContent = true
+      appendedAny = true
 
       for (const tool of toolEntries) {
         session.append('tool/call', {
@@ -203,14 +439,13 @@ export function replayUpdatesToSession(
           name: tool.name,
           arguments: tool.argsJson,
         })
-        const result = tool.completed ?? { output: 'Completed.', isError: false }
         session.append('tool/result', {
           turn,
           step,
           message: createToolResultMessage({
             callId: tool.callId,
-            content: [{ type: 'text', text: result.output }],
-            isError: result.isError,
+            content: [{ type: 'text', text: tool.output }],
+            isError: tool.isError,
           }),
         }, { surfaceOp: 'append' })
       }
@@ -226,118 +461,77 @@ export function replayUpdatesToSession(
     }
   }
 
-  const flushUserText = (): void => {
-    if (pendingUserText.length === 0) return
-    const text = pendingUserText
-    pendingUserText = ''
-    if (inTurn) {
-      flushAssistantStep(true)
-    }
-    ensureStep()
-    const userEvent = session.append('user/message', createUserMessage({
-      content: [{ type: 'text', text }],
-      source: { kind: 'user' },
-    }), { surfaceOp: 'append' })
-    if (firstHumanUserSeq === undefined) {
-      firstHumanUserSeq = userEvent.seq
-    }
-    hasAnyContent = true
-  }
-
-  for (const update of updates) {
-    switch (update.sessionUpdate) {
-      case 'user_message_chunk': {
-        const content = update.content as { text?: unknown } | undefined
-        const text = typeof content?.text === 'string' ? content.text : ''
-        if (text.length > 0) {
-          if (pendingReasoning.length > 0 || pendingText.length > 0 || pendingTools.size > 0) {
-            flushAssistantStep(true)
-          }
-          pendingUserText += text
+  for (const item of unseen) {
+    switch (item.kind) {
+      case 'user': {
+        if (inTurn || pendingReasoning.length > 0 || pendingText.length > 0 || pendingTools.length > 0) {
+          flushAssistantStep(true)
         }
+        ensureStep()
+        const userEvent = session.append('user/message', createUserMessage({
+          content: [{ type: 'text', text: item.text }],
+          source: { kind: 'user' },
+        }), { surfaceOp: 'append' })
+        if (firstHumanUserSeq === undefined) firstHumanUserSeq = userEvent.seq
+        appendedAny = true
         break
       }
-      case 'agent_thought_chunk': {
-        flushUserText()
-        const content = update.content as { text?: unknown } | undefined
-        const text = typeof content?.text === 'string' ? content.text : ''
-        if (text.length > 0) {
-          // Thoughts after a tool batch start the next step cleanly.
-          if (pendingTools.size > 0) {
-            flushAssistantStep(false)
-          }
-          pendingReasoning += text
-        }
+      case 'thought': {
+        if (pendingTools.length > 0) flushAssistantStep(false)
+        pendingReasoning += pendingReasoning.length > 0 ? `\n${item.text}` : item.text
         break
       }
-      case 'agent_message_chunk': {
-        flushUserText()
-        const content = update.content as { text?: unknown } | undefined
-        const text = typeof content?.text === 'string' ? content.text : ''
-        if (text.length > 0) {
-          // Assistant prose after a tool batch belongs to the next step.
-          if (pendingTools.size > 0) {
-            flushAssistantStep(false)
-          }
-          pendingText += text
-        }
+      case 'text': {
+        if (pendingTools.length > 0) flushAssistantStep(false)
+        pendingText += item.text
         break
       }
-      case 'tool_call':
-      case 'tool_call_update': {
-        flushUserText()
-        const tc = update as AcpToolCallUpdate
-        const callId = brandString<ToolCallId>(tc.toolCallId)
-        const existing = pendingTools.get(tc.toolCallId)
-        // If a completed tool call id is somehow reused in replay, flush first to keep ids unique per step.
-        if (existing !== undefined && existing.completed !== undefined && update.sessionUpdate === 'tool_call') {
+      case 'tool': {
+        if (stepToolIds.has(item.callId)) {
           flushAssistantStep(false)
         }
-        const current = pendingTools.get(tc.toolCallId)
-        const entry = current ?? {
-          callId,
-          name: tc.name ?? tc.title ?? 'tool',
-          argsJson: formatArgs(tc),
-        }
-        if (tc.status === 'completed' || tc.status === 'failed') {
-          entry.completed = {
-            output: extractOutput(tc),
-            isError: tc.status === 'failed',
-          }
-        }
-        pendingTools.set(tc.toolCallId, entry)
+        stepToolIds.add(item.callId)
+        pendingTools.push(item)
         break
       }
-      default:
-        break
     }
   }
 
-  flushUserText()
   flushAssistantStep(true)
 
-  if (!hasAnyContent) return false
-
-  if (title !== undefined) {
+  // Update title only if new content exists (or title changed) and user hasn't manually renamed.
+  if (title !== undefined && !existing.hasUserTitle && (appendedAny || existing.currentTitle === undefined)) {
     const normalized = truncateTitleUtf8(title.replace(/\s+/g, ' ').trim(), 80)
-    if (normalized.length > 0) {
+    if (normalized.length > 0 && normalized !== existing.currentTitle) {
       if (firstHumanUserSeq !== undefined) {
         session.append('session/title', {
           title: normalized,
           messageSeqs: [firstHumanUserSeq],
           source: { kind: 'provider', provider: SessionTitleProviderId('antigravity') },
         })
-      } else {
+        appendedAny = true
+      } else if (existingEvents.length > 0 || appendedAny) {
         session.append('session/title', {
           title: normalized,
           messageSeqs: [],
           source: { kind: 'user' },
         })
+        appendedAny = true
       }
     }
   }
 
-  return true
+  return appendedAny
+}
+
+/** Backwards-compatible alias for fresh-session replay. */
+export function replayUpdatesToSession(
+  session: Session,
+  updates: readonly AcpSessionUpdate[],
+  modelId: string,
+  title?: string,
+): boolean {
+  return appendUpdatesToSession(session, updates, modelId, title)
 }
 
 function parseTimestamp(iso: string | undefined): number {
@@ -378,11 +572,11 @@ async function ensureWorkspaceAttached(ctx: Context, cwd: string, sessionId: Ses
   }
 }
 
-function warmProjectionCache(ctx: Context, session: Session): void {
+function warmProjectionCache(ctx: Context, session: Session, inheritedEventCount = SessionLogOffset(0)): void {
   const projCache = ctx.get('sessionProjectionCache')
   if (projCache === undefined) return
   try {
-    projCache.coldSnapshot(session.header, SessionLogOffset(0), session.snapshotEvents())
+    projCache.coldSnapshot(session.header, inheritedEventCount, session.snapshotEvents())
   } catch (error: unknown) {
     ctx.logger.warn(`[agy-acp] failed to warm projection cache for "${session.id}": ${errorChain(error)}`)
   }
@@ -410,8 +604,12 @@ async function warmExistingProjectionCache(ctx: Context, sessionId: SessionId): 
 
 /**
  * Sync existing `agy` conversations into DSH's persistence, projection cache,
- * and workspace sidebar. Automatically refreshes cold sessions whose upstream
- * `agy` `updatedAt` timestamp advanced since the previous sync.
+ * and workspace sidebar.
+ *
+ * When an `agy` conversation advances externally (e.g. via `agy` CLI/IDE or an
+ * asynchronous background task), this appends ONLY the unrecorded delta:
+ * - onto the **live** DSH session if open & idle (streaming live to the browser!)
+ * - onto the **cold** persisted DSH session otherwise (strictly append-only!)
  */
 export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions): Promise<HistorySyncResult> {
   const persistence = ctx.get('sessionPersistence')
@@ -431,23 +629,25 @@ export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions):
     const resolvedCwd = item.cwd !== undefined && existsSync(item.cwd) ? item.cwd : process.cwd()
     const upstreamUpdatedAt = parseTimestamp(item.updatedAt)
 
-    // Never overwrite a session currently live/open inside DSH.
-    if (ctx.sessions.get(dshSessionId) !== undefined) {
+    const existing = await persistence.stat(dshSessionId)
+    const binding = options.bindings.get(dshSessionId)
+    const liveSession = ctx.sessions.get(dshSessionId)
+    const liveAgent = ctx.agents.get(dshSessionId)
+
+    // Skip if DSH itself is actively driving a turn on this session right now.
+    if (liveAgent !== undefined && liveAgent.status === 'running') {
       skipped += 1
       continue
     }
 
-    const existing = await persistence.stat(dshSessionId)
-    const binding = options.bindings.get(dshSessionId)
-    const needsRefresh = existing !== undefined
-      && binding !== undefined
-      && upstreamUpdatedAt > binding.updatedAt
-      && existing.location?.kind === 'jsonl'
-      && typeof existing.location.path === 'string'
+    const isStale = existing !== undefined
+      && upstreamUpdatedAt > (binding?.updatedAt ?? existing.header.createdAt)
 
-    if (existing !== undefined && !needsRefresh) {
+    if (existing !== undefined && !isStale) {
       await ensureWorkspaceAttached(ctx, existing.header.cwd ?? resolvedCwd, dshSessionId)
-      await warmExistingProjectionCache(ctx, dshSessionId)
+      if (liveSession === undefined) {
+        await warmExistingProjectionCache(ctx, dshSessionId)
+      }
       skipped += 1
       continue
     }
@@ -473,6 +673,69 @@ export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions):
       await options.client.closeSession(item.sessionId)
     }
 
+    // Case 1: Session is LIVE and idle inside DSH -> append delta directly to the live session!
+    if (liveSession !== undefined) {
+      const ingestor = options.getLiveIngestor?.(dshSessionId)
+      if (ingestor === undefined) {
+        skipped += 1
+        continue
+      }
+      const changed = await ingestor.ingestExternalUpdates(updates, modelId, item.title)
+      options.bindings.set(dshSessionId, {
+        agySessionId: item.sessionId,
+        cwd: resolvedCwd,
+        updatedAt: upstreamUpdatedAt,
+      })
+      if (changed) refreshed += 1
+      else skipped += 1
+      continue
+    }
+
+    // Case 2: Session already exists on disk (COLD) -> strictly append delta events!
+    if (existing !== undefined) {
+      let handle
+      try {
+        handle = await persistence.open(dshSessionId, 'write')
+      } catch {
+        // Another writer (e.g. concurrent browser open) claimed it; retry next tick.
+        skipped += 1
+        continue
+      }
+      let changed = false
+      try {
+        const restored = await handle.read()
+        const working = Session.fromRestore(
+          dshSessionId,
+          restored.events,
+          handle.header,
+          handle.inheritedEventCount,
+          restored.eventState,
+        )
+        const beforeCount = working.snapshotEvents().length
+        changed = appendUpdatesToSession(working, updates, modelId, item.title)
+        if (changed) {
+          const suffix = working.snapshotEvents(SessionLogOffset(beforeCount))
+          if (suffix.length > 0) {
+            await handle.append(suffix)
+            await handle.flush()
+          }
+          warmProjectionCache(ctx, working, handle.inheritedEventCount)
+        }
+      } finally {
+        await handle.close()
+      }
+      options.bindings.set(dshSessionId, {
+        agySessionId: item.sessionId,
+        cwd: resolvedCwd,
+        updatedAt: upstreamUpdatedAt,
+      })
+      await ensureWorkspaceAttached(ctx, existing.header.cwd ?? resolvedCwd, dshSessionId)
+      if (changed) refreshed += 1
+      else skipped += 1
+      continue
+    }
+
+    // Case 3: Brand-new historical `agy` session -> create, persist, warm title cache, attach workspace!
     const independent = Session.create(dshSessionId, undefined, {
       version: SESSION_FORMAT_VERSION,
       id: dshSessionId,
@@ -481,19 +744,10 @@ export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions):
       isSeeded: false,
     })
 
-    const populated = replayUpdatesToSession(independent, updates, modelId, item.title)
+    const populated = appendUpdatesToSession(independent, updates, modelId, item.title)
     if (!populated) {
       skipped += 1
       continue
-    }
-
-    if (needsRefresh && existing?.location?.kind === 'jsonl' && typeof existing.location.path === 'string') {
-      // Double-check the session wasn't opened live while `session/load` awaited.
-      if (ctx.sessions.get(dshSessionId) !== undefined) {
-        skipped += 1
-        continue
-      }
-      rmSync(dirname(existing.location.path), { recursive: true, force: true })
     }
 
     const handle = await persistence.create(independent.header)
@@ -507,7 +761,6 @@ export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions):
       await handle.close()
     }
 
-    // Immediately populate DSH's projection cache so sidebar titles & stats show without clicking in.
     warmProjectionCache(ctx, independent)
 
     options.bindings.set(dshSessionId, {
@@ -517,8 +770,7 @@ export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions):
     })
 
     await ensureWorkspaceAttached(ctx, resolvedCwd, dshSessionId)
-    if (needsRefresh) refreshed += 1
-    else imported += 1
+    imported += 1
   }
 
   return { listed: sessions.length, imported, refreshed, skipped, modelsDiscovered }

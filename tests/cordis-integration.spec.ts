@@ -14,6 +14,7 @@ import AgentRegistry from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import * as SessionPersistenceJsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import AgyAcpAgentFactory, { AGY_PROVIDER_ID } from '../src/index.js'
@@ -153,6 +154,95 @@ describe('AgyAcpAgentFactory Cordis integration', () => {
       }
 
       await handle.dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('handles interleaved parallel tools and unsolicited post-turn background wakeups cleanly (V4 valid)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-agy-bg-int-'))
+    tempDirs.push(dir)
+
+    const bgScript = `
+      const readline = require('node:readline');
+      const rl = readline.createInterface({ input: process.stdin });
+      function send(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'BG Mock', version: '1.0' } } });
+        } else if (msg.method === 'session/new') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'bg-sess-1', models: { availableModels: [{ modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }], currentModelId: 'gemini-4-neon-high' } } });
+        } else if (msg.method === 'session/set_model' || msg.method === 'session/close') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        } else if (msg.method === 'session/prompt') {
+          // Interleaved parallel tools: A starts, B starts, A finishes, early prose arrives while B is still running, B finishes!
+          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'bg-sess-1', update: { sessionUpdate: 'tool_call', toolCallId: 'tool_A', name: 'run_command', status: 'in_progress', rawInput: { cmd: 'a' } } } });
+          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'bg-sess-1', update: { sessionUpdate: 'tool_call', toolCallId: 'tool_B', name: 'run_command', status: 'in_progress', rawInput: { cmd: 'b' } } } });
+          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'bg-sess-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tool_A', name: 'run_command', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'A_OK' } }] } } });
+          // Interleaved text arriving while tool_B is still running — must be deferred to step 2!
+          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'bg-sess-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Both tools finished.' } } } });
+          send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'bg-sess-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tool_B', name: 'run_command', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'B_OK' } }] } } });
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+          // 50ms AFTER session/prompt returned, push an unsolicited background task wakeup!
+          setTimeout(() => {
+            send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'bg-sess-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Async background wakeup arrived!' } } } });
+          }, 50);
+        }
+      });
+    `
+    const binPath = join(dir, 'mock-bg-agy')
+    writeFileSync(binPath, `#!${process.execPath}\n${bgScript}\n`, 'utf8')
+    chmodSync(binPath, 0o755)
+
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SessionPersistenceJsonl, { root: join(dir, 'sessions') })
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(ApprovalService, { policy: 'ask' })
+    await ctx.plugin(AgyAcpAgentFactory, {
+      agyBinary: binPath,
+      probeModelsOnStartup: false,
+      syncHistoryOnStartup: false,
+      bindingsPath: join(dir, 'bindings.json'),
+    })
+
+    try {
+      const id = brandString<SessionId>('session-bg-test')
+      const handle = await ctx.agents.create({
+        sessionId: id,
+        meta: { cwd: dir },
+        agentOptions: { provider: AGY_PROVIDER_ID, model: 'gemini-4-neon-high' },
+      })
+
+      handle.agent.followup(createUserMessage({
+        content: [{ type: 'text', text: 'Run parallel tasks' }],
+        source: { kind: 'user' },
+      }))
+
+      await handle.agent.whenIdle()
+      // Wait for the unsolicited post-turn background wakeup + 2s quiescence close
+      await new Promise(resolve => setTimeout(resolve, 2300))
+
+      const events = handle.agent.session.snapshotEvents()
+      const texts = events
+        .filter(e => e.type === 'assistant/message')
+        .flatMap(e => e.data.message.content.filter(b => b.type === 'text').map(b => b.text))
+
+      expect(texts).toContain('Both tools finished.')
+      expect(texts).toContain('Async background wakeup arrived!')
+      expect(events.filter(e => e.type === 'tool/call')).toHaveLength(2)
+      expect(events.filter(e => e.type === 'tool/result')).toHaveLength(2)
+
+      await handle.dispose()
+
+      // Verify persisted session passes strict DSH V4 cold-read validation!
+      const readHandle = await ctx.sessionPersistence.open(id, 'read')
+      const restored = await readHandle.read()
+      await readHandle.close()
+      expect(restored.events.length).toBeGreaterThan(0)
     } finally {
       await ctx.fiber.dispose()
     }

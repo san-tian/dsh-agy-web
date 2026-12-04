@@ -94,7 +94,7 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
     probeModelsOnStartup: z.boolean().default(true),
     syncHistoryOnStartup: z.boolean().default(true),
     syncHistoryLimit: z.number().step(1).min(0).default(30),
-    syncHistoryIntervalMs: z.number().step(1).min(0).default(30_000),
+    syncHistoryIntervalMs: z.number().step(1).min(0).default(15_000),
     bindingsPath: z.string(),
   }) as z<Partial<Config>, Config>
 
@@ -105,6 +105,7 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
   private readonly client: AgyAcpClient
   private readonly teardownAbort = new AbortController()
   private readonly liveAgents = new Set<() => Promise<void>>()
+  private readonly liveAgentMap = new Map<SessionId, AgyAcpAgent>()
   private modelProjectionHandle!: ProjectionHandle<ModelSelectionProjectionState>
   private inboxProjectionHandle!: ProjectionHandle<InboxProjectionState>
   private historySyncInFlight: Promise<void> | undefined
@@ -182,6 +183,7 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
       client: this.client,
       bindings: this.bindings,
       limit: this.config.syncHistoryLimit,
+      getLiveIngestor: id => this.liveAgentMap.get(id),
       onModelsDiscovered: (models, currentModelId) => this.handleModelsDiscovered(models, currentModelId),
     })
     if (result.imported > 0 || result.refreshed > 0) {
@@ -371,6 +373,8 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
         agent.cancel({ kind: 'disposed' }, { keepInbox: !ready })
         await agent.whenIdle()
       } finally {
+        agent.disposeAcpListeners()
+        if (this.liveAgentMap.get(id) === agent) this.liveAgentMap.delete(id)
         await agent.scope.dispose().catch(() => {})
         await stored?.handle.close().catch(() => {})
         detachAgent?.()
@@ -406,6 +410,7 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
         commit?.commit()
         abort.signal.throwIfAborted()
         detachAgent = hostCtx.agents.enter(agent)
+        this.liveAgentMap.set(id, agent)
         await hostCtx.agents.announce(agent, source, abort.signal)
         abort.signal.throwIfAborted()
         ready = true

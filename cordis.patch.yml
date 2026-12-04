@@ -121,4 +121,4 @@
         probeModelsOnStartup: true
         syncHistoryOnStartup: !!js process.env.AGY_SYNC_HISTORY !== '0' && process.env.AGY_SYNC_HISTORY !== 'false'
         syncHistoryLimit: !!js Number(process.env.AGY_SYNC_HISTORY_LIMIT || 30)
-        syncHistoryIntervalMs: !!js Number(process.env.AGY_SYNC_HISTORY_INTERVAL_MS || 30000)
+        syncHistoryIntervalMs: !!js Number(process.env.AGY_SYNC_HISTORY_INTERVAL_MS || 15000)
