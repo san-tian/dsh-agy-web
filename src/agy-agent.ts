@@ -33,7 +33,7 @@ import {
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
 import { createScope, type Scope } from '@deepseek-ai/dsh-scope'
-import type { Session, SessionId, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId, SessionSeq, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
 import { SessionTitleProviderId, truncateTitleUtf8 } from '@deepseek-ai/dsh-session-title'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type {
@@ -554,8 +554,16 @@ export class AgyAcpAgent implements Agent {
     if (normalized.length === 0 || normalized === this.lastKnownTitle) return
     this.lastKnownTitle = normalized
     try {
-      // Preserve explicit user renames.
+      // Preserve explicit user renames and cite the first human user/message seq per V4 format rules.
       const events = this.session.snapshotEvents()
+      let firstHumanUserSeq: SessionSeq | undefined
+      for (const event of events) {
+        if (event.type === 'user/message' && event.data.source.kind === 'user') {
+          firstHumanUserSeq = event.seq
+          break
+        }
+      }
+      if (firstHumanUserSeq === undefined) return
       for (let i = events.length - 1; i >= 0; i -= 1) {
         const event = events[i]
         if (event.type === 'session/title') {
@@ -566,7 +574,7 @@ export class AgyAcpAgent implements Agent {
       }
       this.session.append('session/title', {
         title: normalized,
-        messageSeqs: [],
+        messageSeqs: [firstHumanUserSeq],
         source: { kind: 'provider', provider: SessionTitleProviderId('antigravity') },
       })
     } catch {
@@ -646,6 +654,41 @@ export class AgyAcpAgent implements Agent {
     let unsubscribeUpdates: (() => void) | undefined
     let unsubscribePermissions: (() => void) | undefined
 
+    const recordedCalls = new Map<string, {
+      callId: ToolCallId
+      name: string
+      argsJson: string
+      step: number
+      announced: boolean
+      settled: boolean
+    }>()
+
+    const resolveDanglingToolCalls = (reasonText: string): void => {
+      for (const entry of recordedCalls.values()) {
+        if (entry.step !== currentStep || entry.settled) continue
+        if (!entry.announced) {
+          entry.announced = true
+          this.session.append('tool/call', {
+            turn,
+            step: entry.step,
+            callId: entry.callId,
+            name: entry.name,
+            arguments: entry.argsJson,
+          })
+        }
+        entry.settled = true
+        this.session.append('tool/result', {
+          turn,
+          step: entry.step,
+          message: createToolResultMessage({
+            callId: entry.callId,
+            content: [{ type: 'text', text: reasonText }],
+            isError: true,
+          }),
+        }, { surfaceOp: 'append' })
+      }
+    }
+
     try {
       const claimed = this.inbox.claim('next-turn', turn)
       if (claimed.length === 0) {
@@ -672,7 +715,6 @@ export class AgyAcpAgent implements Agent {
       signal.throwIfAborted()
 
       streamState = createStepStream(step)
-      const recordedCalls = new Map<string, { name: string; step: number; settled: boolean }>()
 
       unsubscribePermissions = this.deps.client.setPermissionHandler(
         agySessionId,
@@ -716,15 +758,15 @@ export class AgyAcpAgent implements Agent {
             const toolName = tc.name ?? tc.title ?? 'tool'
             const argsJson = formatToolArgs(tc)
             if (!recordedCalls.has(tc.toolCallId)) {
-              recordedCalls.set(tc.toolCallId, { name: toolName, step: currentStep, settled: false })
-              streamState?.pushToolCall(callId, toolName, argsJson)
-              this.session.append('tool/call', {
-                turn,
-                step: currentStep,
+              recordedCalls.set(tc.toolCallId, {
                 callId,
                 name: toolName,
-                arguments: argsJson,
+                argsJson,
+                step: currentStep,
+                announced: false,
+                settled: false,
               })
+              streamState?.pushToolCall(callId, toolName, argsJson)
             }
             break
           }
@@ -740,32 +782,44 @@ export class AgyAcpAgent implements Agent {
               }
               const toolName = tc.name ?? tc.title ?? 'tool'
               const argsJson = formatToolArgs(tc)
-              info = { name: toolName, step: currentStep, settled: false }
-              recordedCalls.set(tc.toolCallId, info)
-              streamState?.pushToolCall(callId, toolName, argsJson)
-              this.session.append('tool/call', {
-                turn,
-                step: currentStep,
+              info = {
                 callId,
                 name: toolName,
-                arguments: argsJson,
-              })
+                argsJson,
+                step: currentStep,
+                announced: false,
+                settled: false,
+              }
+              recordedCalls.set(tc.toolCallId, info)
+              streamState?.pushToolCall(callId, toolName, argsJson)
             }
             if (info.settled) break
-            info.settled = true
 
-            // Commit the assistant message holding this step's tool call(s) before appending tool/result.
+            // V4 format invariant: assistant/message advertising tool-call blocks
+            // MUST commit BEFORE tool/call and tool/result.
             if (streamState !== undefined && !streamState.attempt.ended && streamState.hasContent) {
               streamState.commit(this.session, modelId, 'tool-calls')
             }
 
+            if (!info.announced) {
+              info.announced = true
+              this.session.append('tool/call', {
+                turn,
+                step: info.step,
+                callId: info.callId,
+                name: info.name,
+                arguments: info.argsJson,
+              })
+            }
+
+            info.settled = true
             const isError = tc.status === 'failed'
             const outputText = extractToolOutputText(tc)
             this.session.append('tool/result', {
               turn,
               step: info.step,
               message: createToolResultMessage({
-                callId,
+                callId: info.callId,
                 content: [{ type: 'text', text: outputText }],
                 isError,
               }),
@@ -801,8 +855,13 @@ export class AgyAcpAgent implements Agent {
       signal.throwIfAborted()
 
       const usage = mapAcpUsage(result.usage)
+      const hasUnsettledStepTools = [...recordedCalls.values()]
+        .some(entry => entry.step === currentStep && !entry.settled)
       if (streamState !== undefined && !streamState.attempt.ended) {
-        streamState.commit(this.session, modelId, 'stop', usage)
+        streamState.commit(this.session, modelId, hasUnsettledStepTools ? 'tool-calls' : 'stop', usage)
+      }
+      if (hasUnsettledStepTools) {
+        resolveDanglingToolCalls('Tool call completed without explicit output.')
       }
       closeStep()
       turnEnds = result.stopReason === 'max_tokens' ? { kind: 'max-tokens' } : { kind: 'completed' }
@@ -816,6 +875,8 @@ export class AgyAcpAgent implements Agent {
           } catch {
             streamState.abandon()
           }
+        } else if (streamState?.attempt.ended) {
+          resolveDanglingToolCalls('Cancelled.')
         }
         closeStep()
         turnEnds = { kind: 'aborted', reason: cause }
@@ -826,7 +887,11 @@ export class AgyAcpAgent implements Agent {
         }
         throw error
       }
-      streamState?.abandon()
+      if (streamState?.attempt.ended) {
+        resolveDanglingToolCalls('Aborted due to error.')
+      } else {
+        streamState?.abandon()
+      }
       closeStep()
       turnEnds = {
         kind: 'error',

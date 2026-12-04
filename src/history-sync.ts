@@ -22,7 +22,7 @@ import {
   type ContentBlock,
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, Session, type SessionId, type SessionSeq } from '@deepseek-ai/dsh-session'
 import { SessionTitleProviderId, truncateTitleUtf8 } from '@deepseek-ai/dsh-session-title'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type {
@@ -121,6 +121,8 @@ export function replayUpdatesToSession(
   let inTurn = false
   let inStep = false
   let hasAnyContent = false
+  let contextLogged = false
+  let firstHumanUserSeq: SessionSeq | undefined
 
   let pendingUserText = ''
   let pendingReasoning = ''
@@ -146,6 +148,14 @@ export function replayUpdatesToSession(
     step += 1
     inStep = true
     session.append('step/start', { turn, step })
+    if (!contextLogged) {
+      contextLogged = true
+      session.append('request/context', {
+        provider: AGY_PROVIDER_ID,
+        model: modelId,
+        contextWindow: 1_048_576,
+      })
+    }
   }
 
   const flushAssistantStep = (closeTurnAfter: boolean): void => {
@@ -217,10 +227,13 @@ export function replayUpdatesToSession(
       flushAssistantStep(true)
     }
     ensureStep()
-    session.append('user/message', createUserMessage({
+    const userEvent = session.append('user/message', createUserMessage({
       content: [{ type: 'text', text }],
       source: { kind: 'user' },
     }), { surfaceOp: 'append' })
+    if (firstHumanUserSeq === undefined) {
+      firstHumanUserSeq = userEvent.seq
+    }
     hasAnyContent = true
   }
 
@@ -291,20 +304,22 @@ export function replayUpdatesToSession(
 
   if (!hasAnyContent) return false
 
-  session.append('request/context', {
-    provider: AGY_PROVIDER_ID,
-    model: modelId,
-    contextWindow: 1_048_576,
-  })
-
   if (title !== undefined) {
     const normalized = truncateTitleUtf8(title.replace(/\s+/g, ' ').trim(), 80)
     if (normalized.length > 0) {
-      session.append('session/title', {
-        title: normalized,
-        messageSeqs: [],
-        source: { kind: 'provider', provider: SessionTitleProviderId('antigravity') },
-      })
+      if (firstHumanUserSeq !== undefined) {
+        session.append('session/title', {
+          title: normalized,
+          messageSeqs: [firstHumanUserSeq],
+          source: { kind: 'provider', provider: SessionTitleProviderId('antigravity') },
+        })
+      } else {
+        session.append('session/title', {
+          title: normalized,
+          messageSeqs: [],
+          source: { kind: 'user' },
+        })
+      }
     }
   }
 

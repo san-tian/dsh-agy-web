@@ -1,9 +1,10 @@
 # DeepSeek Harness Web UI overlay backed 100% by Google Antigravity (`agy acp`).
 #
-# Keeps DSH's full Web UI, session sidebar, trajectory viewer, approval cards,
-# workspace files, terminal, and appearance/skin plugin ecosystem while
-# completely disabling DSH's own agent loop, system prompts, presets, and LLM
-# providers so 100% of execution runs inside `agy acp`.
+# Keeps DSH's full Web UI, session sidebar, workspace file tree, document
+# preview, integrated terminal, trajectory viewer, approval cards, model picker,
+# and appearance/skin plugin ecosystem while disabling DSH's own agent loop,
+# system prompts, LLM providers, and ineffective DSH-only UI panels so 100% of
+# execution runs natively inside `agy acp`.
 
 # 1. Disable DSH's default ReactLoopAgent (no DSH prompts, no DSH tools, no DSH loop)
 - id: agent-loop
@@ -47,13 +48,68 @@
 - id: harness-dev-context
   disabled: true
 
-# 4. Point DSH's default model selection at the Antigravity ACP provider
+# 4. Disable DSH UI settings pages & composer widgets that have no effect on `agy`
+- id: ui-settings-account
+  disabled: true
+
+- id: ui-account-notifications
+  disabled: true
+
+- id: ui-settings-models
+  disabled: true
+
+- id: ui-settings-agent-loop
+  disabled: true
+
+- id: ui-settings-shell
+  disabled: true
+
+- id: ui-settings-subagent
+  disabled: true
+
+- id: ui-settings-web-search
+  disabled: true
+
+- id: ui-agent-preset
+  disabled: true
+
+- id: ui-plan
+  disabled: true
+
+- id: ui-permission
+  disabled: true
+
+- id: ui-goal
+  disabled: true
+
+- id: ui-skill
+  disabled: true
+
+- id: ui-schedule
+  disabled: true
+
+- id: ui-workflow-run
+  disabled: true
+
+- id: ui-agent-team
+  disabled: true
+
+- id: ui-subagent
+  disabled: true
+
+- id: ui-jobs
+  disabled: true
+
+- id: ui-message-feedback
+  disabled: true
+
+# 5. Point DSH's default model selection at the Antigravity ACP provider
 - id: agent-default-model
   config:
     provider: antigravity
     model: gemini-4-neon-high
 
-# 5. Mount the Antigravity ACP AgentFactory plugin
+# 6. Mount the Antigravity ACP AgentFactory plugin
 - insert:
     - id: agent-agy-acp
       name: './dist/index.js'
