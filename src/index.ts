@@ -56,6 +56,8 @@ export interface Config {
   syncHistoryOnStartup: boolean
   /** Maximum number of recent `agy` conversations to import at startup. */
   syncHistoryLimit: number
+  /** Interval in ms to poll `agy` for newly created/updated conversations (0 disables polling). */
+  syncHistoryIntervalMs: number
   /** Optional explicit path for the DSH<->ACP session binding sidecar file. */
   bindingsPath?: string
 }
@@ -92,6 +94,7 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
     probeModelsOnStartup: z.boolean().default(true),
     syncHistoryOnStartup: z.boolean().default(true),
     syncHistoryLimit: z.number().step(1).min(0).default(30),
+    syncHistoryIntervalMs: z.number().step(1).min(0).default(30_000),
     bindingsPath: z.string(),
   }) as z<Partial<Config>, Config>
 
@@ -104,6 +107,8 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
   private readonly liveAgents = new Set<() => Promise<void>>()
   private modelProjectionHandle!: ProjectionHandle<ModelSelectionProjectionState>
   private inboxProjectionHandle!: ProjectionHandle<InboxProjectionState>
+  private historySyncInFlight: Promise<void> | undefined
+  private historySyncTimer: ReturnType<typeof setInterval> | undefined
   private accepting = true
 
   constructor(ctx: Context, config: Config) {
@@ -136,12 +141,18 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
 
     let historySyncTriggered = false
     if (this.config.syncHistoryOnStartup && this.config.syncHistoryLimit > 0) {
-      ctx.inject(['sessionPersistence', 'workspaceRegistry'], () => {
+      ctx.inject(['sessionPersistence', 'workspaceRegistry', 'sessionProjectionCache'], () => {
         if (historySyncTriggered) return
         historySyncTriggered = true
-        void this.runHistorySync().catch((error: unknown) => {
-          ctx.logger.warn(`[agy-acp] history sync failed: ${errorChain(error)}`)
-        })
+        void this.triggerHistorySync(true)
+        if (this.config.syncHistoryIntervalMs > 0) {
+          const timer = setInterval(() => {
+            if (!this.isActive()) return
+            void this.triggerHistorySync(false)
+          }, this.config.syncHistoryIntervalMs)
+          timer.unref()
+          this.historySyncTimer = timer
+        }
       })
     }
 
@@ -152,7 +163,19 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
     }
   }
 
-  private async runHistorySync(): Promise<void> {
+  private triggerHistorySync(isStartup: boolean): Promise<void> {
+    if (this.historySyncInFlight !== undefined) return this.historySyncInFlight
+    this.historySyncInFlight = this.runHistorySync(isStartup)
+      .catch((error: unknown) => {
+        this.runtime.ctx.logger.warn(`[agy-acp] history sync failed: ${errorChain(error)}`)
+      })
+      .finally(() => {
+        this.historySyncInFlight = undefined
+      })
+    return this.historySyncInFlight
+  }
+
+  private async runHistorySync(isStartup: boolean): Promise<void> {
     const ctx = this.runtime.ctx
     if (!this.isActive()) return
     const result = await syncAgyHistory(ctx, {
@@ -161,12 +184,12 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
       limit: this.config.syncHistoryLimit,
       onModelsDiscovered: (models, currentModelId) => this.handleModelsDiscovered(models, currentModelId),
     })
-    if (result.imported > 0) {
+    if (result.imported > 0 || result.refreshed > 0) {
       ctx.logger.info(
-        `[agy-acp] synced ${result.imported} historical agy session(s) (${result.skipped} already present/empty, ${result.listed} listed)`,
+        `[agy-acp] synced agy sessions: imported=${result.imported}, refreshed=${result.refreshed}, skipped=${result.skipped}, listed=${result.listed}`,
       )
     }
-    if (this.config.probeModelsOnStartup && !result.modelsDiscovered && this.isActive()) {
+    if (isStartup && this.config.probeModelsOnStartup && !result.modelsDiscovered && this.isActive()) {
       await this.probeModels().catch((error: unknown) => {
         ctx.logger.warn(`[agy-acp] startup model probe failed (will retry on first session): ${errorChain(error)}`)
       })
@@ -197,6 +220,10 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
 
   private async disposeAll(): Promise<void> {
     this.accepting = false
+    if (this.historySyncTimer !== undefined) {
+      clearInterval(this.historySyncTimer)
+      this.historySyncTimer = undefined
+    }
     this.teardownAbort.abort(new Error('agy-acp agent factory is not active'))
     await Promise.allSettled([...this.liveAgents].map(dispose => dispose()))
     await this.client.dispose()

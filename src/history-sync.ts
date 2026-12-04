@@ -1,16 +1,18 @@
 /**
  * Synchronizes existing Google Antigravity (`agy acp`) conversations into
- * DeepSeek Harness's native session persistence & workspace sidebar.
+ * DeepSeek Harness's native session persistence, projection cache (for instant
+ * sidebar titles), and workspace sidebar.
  *
  * Uses `session/list` to discover historical `agy` sessions, replays their
  * history via `session/load` into canonical DSH `SessionEvent`s, persists them
- * through DSH's `SessionPersistence`, attaches them to their matching
- * `WorkspaceRegistry` workspace, and records DSH <-> ACP bindings so clicking
- * any imported conversation in the sidebar immediately shows full history and
- * resumes natively via `session/resume`.
+ * through DSH's `SessionPersistence`, warms `SessionProjectionCache` so titles
+ * show immediately without clicking into each session, refreshes stale cold
+ * sessions when `agy` updates them externally, and attaches them to their
+ * matching `WorkspaceRegistry` workspace.
  */
 
-import { existsSync } from 'node:fs'
+import { existsSync, rmSync } from 'node:fs'
+import { dirname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import {
@@ -22,7 +24,8 @@ import {
   type ContentBlock,
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, type SessionId, type SessionSeq } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, Session, SessionLogOffset, type SessionId, type SessionSeq } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-session-projection-cache'
 import { SessionTitleProviderId, truncateTitleUtf8 } from '@deepseek-ai/dsh-session-title'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type {
@@ -45,6 +48,7 @@ export interface HistorySyncOptions {
 export interface HistorySyncResult {
   readonly listed: number
   readonly imported: number
+  readonly refreshed: number
   readonly skipped: number
   readonly modelsDiscovered: boolean
 }
@@ -107,6 +111,9 @@ function synthesizeStream(blocks: readonly ContentBlock[], finishKind: 'stop' | 
 /**
  * Convert an ordered list of ACP `session/load` replay updates into canonical
  * DSH `SessionEvent`s on an independent `Session` instance.
+ *
+ * Batches consecutive tool calls without intervening thought/text into a single
+ * step to keep long histories compact and faithful to parallel tool execution.
  *
  * @returns true when at least one message or tool call was recorded.
  */
@@ -254,7 +261,13 @@ export function replayUpdatesToSession(
         flushUserText()
         const content = update.content as { text?: unknown } | undefined
         const text = typeof content?.text === 'string' ? content.text : ''
-        if (text.length > 0) pendingReasoning += text
+        if (text.length > 0) {
+          // Thoughts after a tool batch start the next step cleanly.
+          if (pendingTools.size > 0) {
+            flushAssistantStep(false)
+          }
+          pendingReasoning += text
+        }
         break
       }
       case 'agent_message_chunk': {
@@ -262,8 +275,8 @@ export function replayUpdatesToSession(
         const content = update.content as { text?: unknown } | undefined
         const text = typeof content?.text === 'string' ? content.text : ''
         if (text.length > 0) {
-          // If a completed tool batch preceded this assistant text, close the tool step first.
-          if (pendingTools.size > 0 && [...pendingTools.values()].every(t => t.completed !== undefined)) {
+          // Assistant prose after a tool batch belongs to the next step.
+          if (pendingTools.size > 0) {
             flushAssistantStep(false)
           }
           pendingText += text
@@ -276,7 +289,12 @@ export function replayUpdatesToSession(
         const tc = update as AcpToolCallUpdate
         const callId = brandString<ToolCallId>(tc.toolCallId)
         const existing = pendingTools.get(tc.toolCallId)
-        const entry = existing ?? {
+        // If a completed tool call id is somehow reused in replay, flush first to keep ids unique per step.
+        if (existing !== undefined && existing.completed !== undefined && update.sessionUpdate === 'tool_call') {
+          flushAssistantStep(false)
+        }
+        const current = pendingTools.get(tc.toolCallId)
+        const entry = current ?? {
           callId,
           name: tc.name ?? tc.title ?? 'tool',
           argsJson: formatArgs(tc),
@@ -288,10 +306,6 @@ export function replayUpdatesToSession(
           }
         }
         pendingTools.set(tc.toolCallId, entry)
-        // If all currently tracked tool calls are completed, commit this step cleanly.
-        if (entry.completed !== undefined && [...pendingTools.values()].every(t => t.completed !== undefined)) {
-          flushAssistantStep(false)
-        }
         break
       }
       default:
@@ -343,7 +357,6 @@ async function listAllAgySessions(client: AgyAcpClient, limit: number): Promise<
     if (page.nextCursor === undefined || page.nextCursor.length === 0 || page.nextCursor === cursor) break
     cursor = page.nextCursor
   }
-  // Newest first, bounded to `limit`, then imported oldest -> newest so newest end up at top of sidebar.
   return collected
     .sort((a, b) => parseTimestamp(b.updatedAt) - parseTimestamp(a.updatedAt))
     .slice(0, limit)
@@ -365,29 +378,76 @@ async function ensureWorkspaceAttached(ctx: Context, cwd: string, sessionId: Ses
   }
 }
 
+function warmProjectionCache(ctx: Context, session: Session): void {
+  const projCache = ctx.get('sessionProjectionCache')
+  if (projCache === undefined) return
+  try {
+    projCache.coldSnapshot(session.header, SessionLogOffset(0), session.snapshotEvents())
+  } catch (error: unknown) {
+    ctx.logger.warn(`[agy-acp] failed to warm projection cache for "${session.id}": ${errorChain(error)}`)
+  }
+}
+
+async function warmExistingProjectionCache(ctx: Context, sessionId: SessionId): Promise<void> {
+  const persistence = ctx.get('sessionPersistence')
+  const projCache = ctx.get('sessionProjectionCache')
+  if (persistence === undefined || projCache === undefined) return
+  const snap = await persistence.stat(sessionId)
+  if (snap === undefined) return
+  if (projCache.cachedSnapshot(snap.header) !== undefined) return
+  try {
+    const handle = await persistence.open(sessionId, 'read')
+    try {
+      const restored = await handle.read()
+      projCache.coldSnapshot(handle.header, handle.inheritedEventCount, restored.events)
+    } finally {
+      await handle.close()
+    }
+  } catch {
+    // Best-effort cache warm.
+  }
+}
+
 /**
- * Sync existing `agy` conversations into DSH's persistence and workspace list.
+ * Sync existing `agy` conversations into DSH's persistence, projection cache,
+ * and workspace sidebar. Automatically refreshes cold sessions whose upstream
+ * `agy` `updatedAt` timestamp advanced since the previous sync.
  */
 export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions): Promise<HistorySyncResult> {
   const persistence = ctx.get('sessionPersistence')
   if (persistence === undefined) {
-    return { listed: 0, imported: 0, skipped: 0, modelsDiscovered: false }
+    return { listed: 0, imported: 0, refreshed: 0, skipped: 0, modelsDiscovered: false }
   }
 
   const sessions = await listAllAgySessions(options.client, options.limit)
   let imported = 0
+  let refreshed = 0
   let skipped = 0
   let modelsDiscovered = false
 
   for (const item of sessions) {
     const alreadyBoundId = options.bindings.findByAgySessionId(item.sessionId)
     const dshSessionId = brandString<SessionId>(alreadyBoundId ?? `agy-${item.sessionId}`)
-
     const resolvedCwd = item.cwd !== undefined && existsSync(item.cwd) ? item.cwd : process.cwd()
+    const upstreamUpdatedAt = parseTimestamp(item.updatedAt)
+
+    // Never overwrite a session currently live/open inside DSH.
+    if (ctx.sessions.get(dshSessionId) !== undefined) {
+      skipped += 1
+      continue
+    }
 
     const existing = await persistence.stat(dshSessionId)
-    if (existing !== undefined) {
+    const binding = options.bindings.get(dshSessionId)
+    const needsRefresh = existing !== undefined
+      && binding !== undefined
+      && upstreamUpdatedAt > binding.updatedAt
+      && existing.location?.kind === 'jsonl'
+      && typeof existing.location.path === 'string'
+
+    if (existing !== undefined && !needsRefresh) {
       await ensureWorkspaceAttached(ctx, existing.header.cwd ?? resolvedCwd, dshSessionId)
+      await warmExistingProjectionCache(ctx, dshSessionId)
       skipped += 1
       continue
     }
@@ -413,11 +473,10 @@ export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions):
       await options.client.closeSession(item.sessionId)
     }
 
-    const createdAt = parseTimestamp(item.updatedAt)
     const independent = Session.create(dshSessionId, undefined, {
       version: SESSION_FORMAT_VERSION,
       id: dshSessionId,
-      createdAt,
+      createdAt: upstreamUpdatedAt,
       cwd: resolvedCwd,
       isSeeded: false,
     })
@@ -426,6 +485,15 @@ export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions):
     if (!populated) {
       skipped += 1
       continue
+    }
+
+    if (needsRefresh && existing?.location?.kind === 'jsonl' && typeof existing.location.path === 'string') {
+      // Double-check the session wasn't opened live while `session/load` awaited.
+      if (ctx.sessions.get(dshSessionId) !== undefined) {
+        skipped += 1
+        continue
+      }
+      rmSync(dirname(existing.location.path), { recursive: true, force: true })
     }
 
     const handle = await persistence.create(independent.header)
@@ -439,15 +507,19 @@ export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions):
       await handle.close()
     }
 
+    // Immediately populate DSH's projection cache so sidebar titles & stats show without clicking in.
+    warmProjectionCache(ctx, independent)
+
     options.bindings.set(dshSessionId, {
       agySessionId: item.sessionId,
       cwd: resolvedCwd,
-      updatedAt: createdAt,
+      updatedAt: upstreamUpdatedAt,
     })
 
     await ensureWorkspaceAttached(ctx, resolvedCwd, dshSessionId)
-    imported += 1
+    if (needsRefresh) refreshed += 1
+    else imported += 1
   }
 
-  return { listed: sessions.length, imported, skipped, modelsDiscovered }
+  return { listed: sessions.length, imported, refreshed, skipped, modelsDiscovered }
 }
