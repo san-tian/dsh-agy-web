@@ -1,0 +1,65 @@
+# DeepSeek Harness Web UI overlay backed 100% by Google Antigravity (`agy acp`).
+#
+# Keeps DSH's full Web UI, session sidebar, trajectory viewer, approval cards,
+# workspace files, terminal, and appearance/skin plugin ecosystem while
+# completely disabling DSH's own agent loop, system prompts, presets, and LLM
+# providers so 100% of execution runs inside `agy acp`.
+
+# 1. Disable DSH's default ReactLoopAgent (no DSH prompts, no DSH tools, no DSH loop)
+- id: agent-loop
+  disabled: true
+
+# 2. Disable DSH agent presets (they mount DSH persona/system prompts & DSH tools)
+- id: agent-preset-registry
+  disabled: true
+
+- id: preset-standard
+  disabled: true
+
+- id: preset-ptc
+  disabled: true
+
+- id: preset-minimal
+  disabled: true
+
+- id: preset-cordis
+  disabled: true
+
+# 3. Disable DSH's DeepSeek LLM / account / title-LLM / telemetry plugins
+- id: llm-deepseek
+  disabled: true
+
+- id: llm-deepseek-account
+  disabled: true
+
+- id: llm-pi-ai
+  disabled: true
+
+- id: deepseek-account
+  disabled: true
+
+- id: session-title-llm
+  disabled: true
+
+- id: session-telemetry-otel
+  disabled: true
+
+- id: harness-dev-context
+  disabled: true
+
+# 4. Point DSH's default model selection at the Antigravity ACP provider
+- id: agent-default-model
+  config:
+    provider: antigravity
+    model: gemini-4-neon-high
+
+# 5. Mount the Antigravity ACP AgentFactory plugin
+- insert:
+    - id: agent-agy-acp
+      name: './dist/index.js'
+      config:
+        agyBinary: !!js process.env.AGY_BINARY || 'agy'
+        sandbox: !!js process.env.AGY_SANDBOX === '1' || process.env.AGY_SANDBOX === 'true'
+        dangerouslySkipPermissions: !!js process.env.AGY_SKIP_PERMISSIONS === '1' || process.env.AGY_SKIP_PERMISSIONS === 'true'
+        processPerSession: !!js process.env.AGY_PROCESS_PER_SESSION === '1' || process.env.AGY_PROCESS_PER_SESSION === 'true'
+        probeModelsOnStartup: true

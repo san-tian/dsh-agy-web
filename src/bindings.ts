@@ -1,0 +1,73 @@
+/**
+ * Durable sidecar store mapping DeepSeek Harness SessionIds to Antigravity
+ * (`agy acp`) session IDs without introducing non-core event types into DSH's
+ * JSONL session logs.
+ */
+
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { homedir } from 'node:os'
+
+export interface SessionBinding {
+  readonly agySessionId: string
+  readonly cwd: string
+  readonly updatedAt: number
+}
+
+export class SessionBindingStore {
+  private readonly filePath: string
+  private readonly entries = new Map<string, SessionBinding>()
+
+  constructor(filePath?: string) {
+    const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh-agy-web')
+    this.filePath = filePath ?? join(dshHome, 'agy-acp-bindings.json')
+    this.load()
+  }
+
+  get(dshSessionId: string): SessionBinding | undefined {
+    return this.entries.get(dshSessionId)
+  }
+
+  set(dshSessionId: string, binding: SessionBinding): void {
+    this.entries.set(dshSessionId, binding)
+    this.save()
+  }
+
+  delete(dshSessionId: string): void {
+    if (!this.entries.delete(dshSessionId)) return
+    this.save()
+  }
+
+  private load(): void {
+    try {
+      const raw = readFileSync(this.filePath, 'utf8')
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      if (typeof parsed !== 'object' || parsed === null) return
+      for (const [key, value] of Object.entries(parsed)) {
+        if (typeof value !== 'object' || value === null) continue
+        const candidate = value as Partial<SessionBinding>
+        if (typeof candidate.agySessionId === 'string' && typeof candidate.cwd === 'string') {
+          this.entries.set(key, {
+            agySessionId: candidate.agySessionId,
+            cwd: candidate.cwd,
+            updatedAt: typeof candidate.updatedAt === 'number' ? candidate.updatedAt : Date.now(),
+          })
+        }
+      }
+    } catch {
+      // Fresh store or unreadable file: start empty.
+    }
+  }
+
+  private save(): void {
+    try {
+      mkdirSync(dirname(this.filePath), { recursive: true })
+      const obj = Object.fromEntries(this.entries.entries())
+      const tmpPath = `${this.filePath}.${process.pid}.tmp`
+      writeFileSync(tmpPath, JSON.stringify(obj, null, 2), 'utf8')
+      renameSync(tmpPath, this.filePath)
+    } catch {
+      // Best-effort persistence: never crash an active turn over sidecar IO.
+    }
+  }
+}
