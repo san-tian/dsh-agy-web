@@ -63,3 +63,5 @@
         dangerouslySkipPermissions: !!js process.env.AGY_SKIP_PERMISSIONS === '1' || process.env.AGY_SKIP_PERMISSIONS === 'true'
         processPerSession: !!js process.env.AGY_PROCESS_PER_SESSION === '1' || process.env.AGY_PROCESS_PER_SESSION === 'true'
         probeModelsOnStartup: true
+        syncHistoryOnStartup: !!js process.env.AGY_SYNC_HISTORY !== '0' && process.env.AGY_SYNC_HISTORY !== 'false'
+        syncHistoryLimit: !!js Number(process.env.AGY_SYNC_HISTORY_LIMIT || 30)

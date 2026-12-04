@@ -28,6 +28,13 @@ export class SessionBindingStore {
     return this.entries.get(dshSessionId)
   }
 
+  findByAgySessionId(agySessionId: string): string | undefined {
+    for (const [dshSessionId, binding] of this.entries.entries()) {
+      if (binding.agySessionId === agySessionId) return dshSessionId
+    }
+    return undefined
+  }
+
   set(dshSessionId: string, binding: SessionBinding): void {
     this.entries.set(dshSessionId, binding)
     this.save()

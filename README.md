@@ -68,6 +68,8 @@ npm start -- --patch /path/to/your-theme-plugin/cordis.patch.yml
 | `AGY_SANDBOX` | `0` | Set to `1` / `true` to pass `--sandbox` to `agy acp` |
 | `AGY_SKIP_PERMISSIONS` | `0` | Set to `1` / `true` to pass `--dangerously-skip-permissions` to `agy acp` |
 | `AGY_PROCESS_PER_SESSION` | `0` | Set to `1` / `true` to isolate each ACP session in its own worker process |
+| `AGY_SYNC_HISTORY` | `1` | Set to `0` / `false` to disable automatic import of existing `agy` conversations on startup |
+| `AGY_SYNC_HISTORY_LIMIT` | `30` | Maximum number of recent `agy` conversations imported into the DSH sidebar on startup |
 | `DSH_HOME` | `~/.dsh-agy-web` | Isolated DSH data & session storage directory |
 
 ## Using with an existing `dsh` installation

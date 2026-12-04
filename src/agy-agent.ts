@@ -34,6 +34,7 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import { createScope, type Scope } from '@deepseek-ai/dsh-scope'
 import type { Session, SessionId, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
+import { SessionTitleProviderId, truncateTitleUtf8 } from '@deepseek-ai/dsh-session-title'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type {
   AcpPermissionOption,
@@ -549,16 +550,25 @@ export class AgyAcpAgent implements Agent {
 
   private maybeUpdateTitle(title: string | undefined): void {
     if (title === undefined) return
-    const trimmed = title.trim()
-    if (trimmed.length === 0 || trimmed === this.lastKnownTitle) return
-    this.lastKnownTitle = trimmed
-    const titleService = this.hostCtx.get('sessionTitle')
-    if (titleService === undefined) return
+    const normalized = truncateTitleUtf8(title.replace(/\s+/g, ' ').trim(), 80)
+    if (normalized.length === 0 || normalized === this.lastKnownTitle) return
+    this.lastKnownTitle = normalized
     try {
-      // Only auto-set if the user has not explicitly renamed the session.
-      const current = titleService.titleOf?.(this.session)
-      if (current?.source === 'user') return
-      titleService.rename(this.session, trimmed)
+      // Preserve explicit user renames.
+      const events = this.session.snapshotEvents()
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const event = events[i]
+        if (event.type === 'session/title') {
+          if (event.data.source.kind === 'user') return
+          if (event.data.title === normalized) return
+          break
+        }
+      }
+      this.session.append('session/title', {
+        title: normalized,
+        messageSeqs: [],
+        source: { kind: 'provider', provider: SessionTitleProviderId('antigravity') },
+      })
     } catch {
       // Best-effort title sync.
     }

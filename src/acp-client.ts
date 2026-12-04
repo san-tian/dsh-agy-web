@@ -27,6 +27,18 @@ export interface AcpInitializeResult {
   readonly agentCapabilities?: Record<string, unknown>
 }
 
+export interface AcpListedSession {
+  readonly sessionId: string
+  readonly cwd?: string
+  readonly title?: string
+  readonly updatedAt?: string
+}
+
+export interface AcpSessionListResult {
+  readonly sessions?: readonly AcpListedSession[]
+  readonly nextCursor?: string
+}
+
 export interface AcpSessionNewResult {
   readonly sessionId: string
   readonly models?: {
@@ -75,6 +87,7 @@ export interface AcpToolCallUpdate {
 }
 
 export type AcpSessionUpdate =
+  | { readonly sessionUpdate: 'user_message_chunk'; readonly content?: { readonly type?: string; readonly text?: string } }
   | { readonly sessionUpdate: 'agent_message_chunk'; readonly content?: { readonly type?: string; readonly text?: string } }
   | { readonly sessionUpdate: 'agent_thought_chunk'; readonly content?: { readonly type?: string; readonly text?: string } }
   | AcpToolCallUpdate
@@ -186,6 +199,31 @@ export class AgyAcpClient extends EventEmitter {
       if (this.permissionHandlers.get(sessionId) === handler) {
         this.permissionHandlers.delete(sessionId)
       }
+    }
+  }
+
+  async listSessions(cursor?: string): Promise<AcpSessionListResult> {
+    await this.ensureStarted()
+    return await this.request<AcpSessionListResult>('session/list', cursor === undefined ? {} : { cursor })
+  }
+
+  async loadSession(
+    sessionId: string,
+    cwd: string,
+    onUpdate?: (update: AcpSessionUpdate) => void,
+    mcpServers: readonly unknown[] = [],
+  ): Promise<AcpSessionNewResult> {
+    await this.ensureStarted()
+    const unsubscribe = onUpdate === undefined ? undefined : this.onSessionUpdate(sessionId, onUpdate)
+    try {
+      const result = await this.request<Partial<AcpSessionNewResult>>('session/load', {
+        sessionId,
+        cwd,
+        mcpServers,
+      })
+      return { sessionId: result.sessionId ?? sessionId, ...result }
+    } finally {
+      unsubscribe?.()
     }
   }
 

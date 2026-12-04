@@ -30,12 +30,14 @@ import { AgyAcpClient, type AcpModelInfo } from './acp-client.js'
 import { AgyAcpAgent } from './agy-agent.js'
 import { AGY_PROVIDER_ID, AgyLlmAdapter } from './agy-llm-adapter.js'
 import { SessionBindingStore } from './bindings.js'
+import { syncAgyHistory } from './history-sync.js'
 import { inboxProjectionDefinition, type InboxProjectionState } from './inbox.js'
 
 export { AgyAcpClient } from './acp-client.js'
 export { AgyAcpAgent } from './agy-agent.js'
 export { AGY_PROVIDER_ID, AgyLlmAdapter } from './agy-llm-adapter.js'
 export { SessionBindingStore } from './bindings.js'
+export { replayUpdatesToSession, syncAgyHistory } from './history-sync.js'
 
 export interface Config {
   /** Path or command name for the `agy` CLI binary. */
@@ -50,6 +52,10 @@ export interface Config {
   processPerSession: boolean
   /** Probe available models at startup so the Web UI picker populates immediately. */
   probeModelsOnStartup: boolean
+  /** Import existing `agy` conversations into DSH's sidebar at startup. */
+  syncHistoryOnStartup: boolean
+  /** Maximum number of recent `agy` conversations to import at startup. */
+  syncHistoryLimit: number
   /** Optional explicit path for the DSH<->ACP session binding sidecar file. */
   bindingsPath?: string
 }
@@ -84,6 +90,8 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
     dangerouslySkipPermissions: z.boolean().default(false),
     processPerSession: z.boolean().default(false),
     probeModelsOnStartup: z.boolean().default(true),
+    syncHistoryOnStartup: z.boolean().default(true),
+    syncHistoryLimit: z.number().step(1).min(0).default(30),
     bindingsPath: z.string(),
   }) as z<Partial<Config>, Config>
 
@@ -126,8 +134,40 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
     ctx.effect(() => ctx.llm.registerAdapter([AGY_PROVIDER_ID], this.llmAdapter), 'agyAcp.registerLlmAdapter()')
     ctx.effect(() => ctx.agents.setFactory(this), 'agyAcp.setFactory()')
 
-    if (this.config.probeModelsOnStartup) {
+    let historySyncTriggered = false
+    if (this.config.syncHistoryOnStartup && this.config.syncHistoryLimit > 0) {
+      ctx.inject(['sessionPersistence', 'workspaceRegistry'], () => {
+        if (historySyncTriggered) return
+        historySyncTriggered = true
+        void this.runHistorySync().catch((error: unknown) => {
+          ctx.logger.warn(`[agy-acp] history sync failed: ${errorChain(error)}`)
+        })
+      })
+    }
+
+    if (this.config.probeModelsOnStartup && !historySyncTriggered) {
       void this.probeModels().catch((error: unknown) => {
+        ctx.logger.warn(`[agy-acp] startup model probe failed (will retry on first session): ${errorChain(error)}`)
+      })
+    }
+  }
+
+  private async runHistorySync(): Promise<void> {
+    const ctx = this.runtime.ctx
+    if (!this.isActive()) return
+    const result = await syncAgyHistory(ctx, {
+      client: this.client,
+      bindings: this.bindings,
+      limit: this.config.syncHistoryLimit,
+      onModelsDiscovered: (models, currentModelId) => this.handleModelsDiscovered(models, currentModelId),
+    })
+    if (result.imported > 0) {
+      ctx.logger.info(
+        `[agy-acp] synced ${result.imported} historical agy session(s) (${result.skipped} already present/empty, ${result.listed} listed)`,
+      )
+    }
+    if (this.config.probeModelsOnStartup && !result.modelsDiscovered && this.isActive()) {
+      await this.probeModels().catch((error: unknown) => {
         ctx.logger.warn(`[agy-acp] startup model probe failed (will retry on first session): ${errorChain(error)}`)
       })
     }
