@@ -57,6 +57,7 @@ import type {
 import { AGY_PROVIDER_ID, type AgyLlmAdapter } from './agy-llm-adapter.js'
 import { AssistantStreamAttempt } from './assistant-stream.js'
 import type { SessionBindingStore } from './bindings.js'
+import { extractFirstUserMsgId, formatForkSeedContext, type ForkPlan } from './fork.js'
 import { appendUpdatesToSession, type LiveSessionIngestor } from './history-sync.js'
 import { AgyInbox, type InboxProjectionState } from './inbox.js'
 
@@ -69,6 +70,7 @@ export interface AgyAgentDeps {
   readonly client: AgyAcpClient
   readonly llmAdapter: AgyLlmAdapter
   readonly bindings: SessionBindingStore
+  readonly forkPlan?: ForkPlan
   readonly onModelsDiscovered: (
     models: readonly { modelId: string; name: string; description?: string }[],
     currentModelId?: string,
@@ -649,6 +651,7 @@ export class AgyAcpAgent implements Agent, LiveSessionIngestor {
   private agySessionId: string | undefined
   private activeModelId: string | undefined
   private lastKnownTitle: string | undefined
+  private pendingForkPreamble: string | undefined
 
   private boundAcpSessionId: string | undefined
   private unsubscribeAcpUpdates: (() => void) | undefined
@@ -679,6 +682,14 @@ export class AgyAcpAgent implements Agent, LiveSessionIngestor {
     const existingBinding = deps.bindings.get(id)
     if (existingBinding !== undefined) {
       this.agySessionId = existingBinding.agySessionId
+    } else if (deps.forkPlan?.mode === 'seed-replay' && deps.forkPlan.preamble.length > 0) {
+      this.pendingForkPreamble = deps.forkPlan.preamble
+    } else if (session.header.isSeeded) {
+      // Resumed a mid-conversation fork before its first prompt: reconstruct forked prefix from the stored seed.
+      const preamble = formatForkSeedContext(session.snapshotEvents(), session.inheritedEventCount)
+      if (preamble.length > 0) {
+        this.pendingForkPreamble = preamble
+      }
     }
   }
 
@@ -960,10 +971,12 @@ export class AgyAcpAgent implements Agent, LiveSessionIngestor {
 
   private touchBindingTimestamp(): void {
     if (this.agySessionId === undefined) return
+    const firstUserMsgId = extractFirstUserMsgId(this.session.snapshotEvents())
     this.deps.bindings.set(this.id, {
       agySessionId: this.agySessionId,
       cwd: this.session.header.cwd ?? process.cwd(),
       updatedAt: Date.now(),
+      ...(firstUserMsgId === undefined ? {} : { firstUserMsgId }),
     })
   }
 
@@ -991,14 +1004,37 @@ export class AgyAcpAgent implements Agent, LiveSessionIngestor {
       }
     }
 
+    // If this is a native full-tail fork whose ACP fork was deferred, fork now.
+    if (this.deps.forkPlan?.mode === 'native') {
+      try {
+        const forked = await this.deps.client.forkSession(this.deps.forkPlan.parentAgySessionId, cwd, [])
+        signal.throwIfAborted()
+        this.agySessionId = forked.sessionId
+        this.pendingForkPreamble = undefined
+        this.touchBindingTimestamp()
+        if (forked.models?.availableModels !== undefined) {
+          this.deps.onModelsDiscovered(forked.models.availableModels, forked.models.currentModelId)
+        }
+        if (forked.models?.currentModelId !== undefined) {
+          this.activeModelId = forked.models.currentModelId
+        }
+        this.bindAcpListeners(forked.sessionId)
+        return forked.sessionId
+      } catch (error: unknown) {
+        if (signal.aborted) throw error
+        this.hostCtx.logger.warn(
+          `[agy-acp] native session/fork failed, falling back to seeded session/new: ${errorChain(error)}`,
+        )
+        if (this.deps.forkPlan.fallbackPreamble.length > 0) {
+          this.pendingForkPreamble = this.deps.forkPlan.fallbackPreamble
+        }
+      }
+    }
+
     const created = await this.deps.client.newSession(cwd, [])
     signal.throwIfAborted()
     this.agySessionId = created.sessionId
-    this.deps.bindings.set(this.id, {
-      agySessionId: created.sessionId,
-      cwd,
-      updatedAt: Date.now(),
-    })
+    this.touchBindingTimestamp()
     if (created.models?.availableModels !== undefined) {
       this.deps.onModelsDiscovered(created.models.availableModels, created.models.currentModelId)
     }
@@ -1158,6 +1194,11 @@ export class AgyAcpAgent implements Agent, LiveSessionIngestor {
       const modelId = await this.syncSelectedModel(agySessionId)
       signal.throwIfAborted()
 
+      const outboundBlocks: AcpPromptContentBlock[] = this.pendingForkPreamble !== undefined
+        ? [{ type: 'text', text: this.pendingForkPreamble }, ...promptBlocks]
+        : promptBlocks
+      const consumedForkPreamble = this.pendingForkPreamble !== undefined
+
       controller = new TurnStreamController(
         this.session,
         turn,
@@ -1170,8 +1211,11 @@ export class AgyAcpAgent implements Agent, LiveSessionIngestor {
       )
       this.activeTurn = { controller, signal }
 
-      const result = await this.deps.client.prompt(agySessionId, promptBlocks, signal)
+      const result = await this.deps.client.prompt(agySessionId, outboundBlocks, signal)
       signal.throwIfAborted()
+      if (consumedForkPreamble) {
+        this.pendingForkPreamble = undefined
+      }
 
       controller.finish(mapAcpUsage(result.usage))
       turnEnds = result.stopReason === 'max_tokens' ? { kind: 'max-tokens' } : { kind: 'completed' }

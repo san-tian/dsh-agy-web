@@ -30,6 +30,7 @@ import { AgyAcpClient, type AcpModelInfo } from './acp-client.js'
 import { AgyAcpAgent } from './agy-agent.js'
 import { AGY_PROVIDER_ID, AgyLlmAdapter } from './agy-llm-adapter.js'
 import { SessionBindingStore } from './bindings.js'
+import { extractFirstUserMsgId, resolveForkPlan, type ForkPlan } from './fork.js'
 import { syncAgyHistory } from './history-sync.js'
 import { inboxProjectionDefinition, type InboxProjectionState } from './inbox.js'
 
@@ -37,6 +38,7 @@ export { AgyAcpClient } from './acp-client.js'
 export { AgyAcpAgent } from './agy-agent.js'
 export { AGY_PROVIDER_ID, AgyLlmAdapter } from './agy-llm-adapter.js'
 export { SessionBindingStore } from './bindings.js'
+export { formatForkSeedContext, resolveForkPlan } from './fork.js'
 export { replayUpdatesToSession, syncAgyHistory } from './history-sync.js'
 
 export interface Config {
@@ -74,6 +76,7 @@ interface AgentInitOptions {
   readonly stored?: StoredSession
   readonly setup?: AgentSetup
   readonly signal?: AbortSignal
+  readonly forkPlan?: ForkPlan
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -236,6 +239,46 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
   }
 
   async createAgent(ownerCtx: Context, options: CreateAgentOptions): Promise<AgentHandle> {
+    let forkPlan: ForkPlan | undefined
+    if (options.meta?.isSeeded && options.seed !== undefined && options.seed.length > 0) {
+      forkPlan = await resolveForkPlan(this.runtime.ctx, this.bindings, {
+        childSessionId: options.sessionId,
+        seed: options.seed,
+        inheritedEventCount: options.inheritedEventCount,
+        parentSession: options.meta.parentSession,
+        cwd: options.meta.cwd,
+      })
+
+      // Eagerly fork full-tail sessions right at fork creation time so the child
+      // freezes at the parent's current state even if the parent advances later.
+      if (forkPlan.mode === 'native') {
+        const nativePlan = forkPlan
+        const cwd = options.meta.cwd ?? process.cwd()
+        try {
+          const forked = await this.client.forkSession(nativePlan.parentAgySessionId, cwd, [])
+          const firstUserMsgId = extractFirstUserMsgId(options.seed)
+          this.bindings.set(options.sessionId, {
+            agySessionId: forked.sessionId,
+            cwd,
+            updatedAt: Date.now(),
+            ...(firstUserMsgId === undefined ? {} : { firstUserMsgId }),
+          })
+          if (forked.models?.availableModels !== undefined) {
+            this.handleModelsDiscovered(forked.models.availableModels, forked.models.currentModelId)
+          }
+          // Close the idle ACP handle until the user actually prompts in the fork;
+          // ensureAcpSession() will resume it cleanly on first prompt.
+          await this.client.closeSession(forked.sessionId)
+          forkPlan = undefined
+        } catch (error: unknown) {
+          this.runtime.ctx.logger.warn(
+            `[agy-acp] eager native session/fork failed for "${options.sessionId}", falling back to seeded context: ${errorChain(error)}`,
+          )
+          forkPlan = { mode: 'seed-replay', preamble: nativePlan.fallbackPreamble }
+        }
+      }
+    }
+
     using preparation = SessionPreparation.create(this.runtime.ctx.sessions.prepare(options.sessionId, {
       ...(options.seed === undefined ? {} : { seed: options.seed }),
       ...(options.meta === undefined ? {} : { meta: options.meta }),
@@ -249,6 +292,7 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
       setup: options.setup,
       signal: options.signal,
       source: 'startup',
+      ...(forkPlan === undefined ? {} : { forkPlan }),
     })
   }
 
@@ -324,7 +368,7 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
     ownerCtx: Context,
     options: AgentInitOptions,
   ): Promise<AgentHandle> {
-    const { session, agentOptions, source, stored, setup, signal: callerSignal } = options
+    const { session, agentOptions, source, stored, setup, signal: callerSignal, forkPlan } = options
     const id = session.id
     const hostCtx = this.runtime.ctx
 
@@ -356,6 +400,7 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
         client: this.client,
         llmAdapter: this.llmAdapter,
         bindings: this.bindings,
+        ...(forkPlan === undefined ? {} : { forkPlan }),
         onModelsDiscovered: (models, currentModelId) => this.handleModelsDiscovered(models, currentModelId),
       },
     )

@@ -12,6 +12,8 @@ export interface SessionBinding {
   readonly agySessionId: string
   readonly cwd: string
   readonly updatedAt: number
+  /** First human user/message id recorded in this DSH session, used for O(1) fork parent resolution. */
+  readonly firstUserMsgId?: string
 }
 
 export class SessionBindingStore {
@@ -33,6 +35,20 @@ export class SessionBindingStore {
       if (binding.agySessionId === agySessionId) return dshSessionId
     }
     return undefined
+  }
+
+  findAllByFirstUserMsgId(firstUserMsgId: string): { readonly dshSessionId: string; readonly binding: SessionBinding }[] {
+    const matches: { readonly dshSessionId: string; readonly binding: SessionBinding }[] = []
+    for (const [dshSessionId, binding] of this.entries.entries()) {
+      if (binding.firstUserMsgId === firstUserMsgId) {
+        matches.push({ dshSessionId, binding })
+      }
+    }
+    return matches
+  }
+
+  listAll(): { readonly dshSessionId: string; readonly binding: SessionBinding }[] {
+    return [...this.entries.entries()].map(([dshSessionId, binding]) => ({ dshSessionId, binding }))
   }
 
   set(dshSessionId: string, binding: SessionBinding): void {
@@ -58,6 +74,7 @@ export class SessionBindingStore {
             agySessionId: candidate.agySessionId,
             cwd: candidate.cwd,
             updatedAt: typeof candidate.updatedAt === 'number' ? candidate.updatedAt : Date.now(),
+            ...(typeof candidate.firstUserMsgId === 'string' ? { firstUserMsgId: candidate.firstUserMsgId } : {}),
           })
         }
       }

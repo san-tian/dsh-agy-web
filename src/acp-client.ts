@@ -232,6 +232,11 @@ export class AgyAcpClient extends EventEmitter {
     return await this.request<AcpSessionNewResult>('session/new', { cwd, mcpServers })
   }
 
+  async forkSession(sessionId: string, cwd: string, mcpServers: readonly unknown[] = []): Promise<AcpSessionNewResult> {
+    await this.ensureStarted()
+    return await this.request<AcpSessionNewResult>('session/fork', { sessionId, cwd, mcpServers })
+  }
+
   async resumeSession(sessionId: string, cwd: string, mcpServers: readonly unknown[] = []): Promise<AcpSessionNewResult> {
     await this.ensureStarted()
     try {

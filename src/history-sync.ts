@@ -48,6 +48,7 @@ import type {
 } from './acp-client.js'
 import { AGY_PROVIDER_ID } from './agy-llm-adapter.js'
 import type { SessionBindingStore } from './bindings.js'
+import { extractFirstUserMsgId } from './fork.js'
 
 export interface LiveSessionIngestor {
   ingestExternalUpdates(
@@ -681,10 +682,12 @@ export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions):
         continue
       }
       const changed = await ingestor.ingestExternalUpdates(updates, modelId, item.title)
+      const firstUserMsgId = extractFirstUserMsgId(liveSession.snapshotEvents())
       options.bindings.set(dshSessionId, {
         agySessionId: item.sessionId,
         cwd: resolvedCwd,
         updatedAt: upstreamUpdatedAt,
+        ...(firstUserMsgId === undefined ? {} : { firstUserMsgId }),
       })
       if (changed) refreshed += 1
       else skipped += 1
@@ -702,6 +705,7 @@ export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions):
         continue
       }
       let changed = false
+      let firstUserMsgId: string | undefined
       try {
         const restored = await handle.read()
         const working = Session.fromRestore(
@@ -713,6 +717,7 @@ export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions):
         )
         const beforeCount = working.snapshotEvents().length
         changed = appendUpdatesToSession(working, updates, modelId, item.title)
+        firstUserMsgId = extractFirstUserMsgId(working.snapshotEvents())
         if (changed) {
           const suffix = working.snapshotEvents(SessionLogOffset(beforeCount))
           if (suffix.length > 0) {
@@ -728,6 +733,7 @@ export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions):
         agySessionId: item.sessionId,
         cwd: resolvedCwd,
         updatedAt: upstreamUpdatedAt,
+        ...(firstUserMsgId === undefined ? {} : { firstUserMsgId }),
       })
       await ensureWorkspaceAttached(ctx, existing.header.cwd ?? resolvedCwd, dshSessionId)
       if (changed) refreshed += 1
@@ -763,10 +769,12 @@ export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions):
 
     warmProjectionCache(ctx, independent)
 
+    const firstUserMsgId = extractFirstUserMsgId(independent.snapshotEvents())
     options.bindings.set(dshSessionId, {
       agySessionId: item.sessionId,
       cwd: resolvedCwd,
       updatedAt: upstreamUpdatedAt,
+      ...(firstUserMsgId === undefined ? {} : { firstUserMsgId }),
     })
 
     await ensureWorkspaceAttached(ctx, resolvedCwd, dshSessionId)
