@@ -1,27 +1,19 @@
 /**
- * Fork resolution and mid-conversation seed-context formatting for `agy acp`.
+ * Strict native `session/fork` parent resolution for `agy acp`.
  *
- * Strategy:
- * 1. Full-tail fork (forking from the latest state of a parent session bound to
- *    an `agy` conversation): uses `agy acp`'s native `session/fork` so Antigravity
- *    forks server-side with full native context and cache preservation.
- * 2. Mid-conversation fork (forking from an earlier turn/message where the parent
- *    has subsequent turns that must be discarded): `agy acp`'s `session/fork` does
- *    not accept a mid-history cut, so we cleanly start a fresh `session/new` and
- *    prepend a bounded transcript of the exact forked prefix to the first prompt.
+ * Only full-tail forks from a bound `agy` conversation are permitted, because
+ * `agy acp`'s `session/fork` operates strictly from the parent session's latest
+ * server-side state. Mid-conversation forks fail explicitly rather than faking
+ * history via prompt injection.
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { SessionBindingStore } from './bindings.js'
 
-export type ForkPlan =
-  | { readonly mode: 'native'; readonly parentAgySessionId: string; readonly fallbackPreamble: string }
-  | { readonly mode: 'seed-replay'; readonly preamble: string }
-
-const DEFAULT_MAX_PREAMBLE_CHARS = 48_000
-const MAX_TOOL_OUTPUT_CHARS = 800
+export type NativeForkResolution =
+  | { readonly ok: true; readonly parentAgySessionId: string }
+  | { readonly ok: false; readonly reason: string }
 
 /** Extract the first human `user/message` id from a session event log. */
 export function extractFirstUserMsgId(events: readonly SessionEvent[]): string | undefined {
@@ -86,84 +78,10 @@ async function readSessionEvents(ctx: Context, sessionId: SessionId): Promise<re
 }
 
 /**
- * Format the inherited fork prefix events into a concise, bounded conversation
- * transcript used when a mid-conversation fork (or fallback) initializes a
- * fresh `agy acp` session.
+ * Resolve the exact parent `agy` session id for a full-tail native fork.
+ * Rejects mid-conversation cuts or unbound parents with a clear error reason.
  */
-export function formatForkSeedContext(
-  events: readonly SessionEvent[],
-  inheritedEventCount?: SessionLogOffset,
-  maxChars = DEFAULT_MAX_PREAMBLE_CHARS,
-): string {
-  const end = inheritedEventCount === undefined
-    ? events.length
-    : Math.min(events.length, Number(inheritedEventCount))
-
-  const sections: string[] = []
-  for (let i = 0; i < end; i += 1) {
-    const event = events[i]
-    if (event.type === 'session/end-seed') break
-    if (event.type === 'user/message' && event.data.source.kind === 'user') {
-      const text = event.data.content
-        .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-        .map(b => b.text)
-        .join('\n')
-        .trim()
-      if (text.length > 0) {
-        sections.push(`[User]\n${text}`)
-      }
-    } else if (event.type === 'assistant/message') {
-      const parts: string[] = []
-      for (const block of event.data.message.content) {
-        if (block.type === 'text' && block.text.trim().length > 0) {
-          parts.push(block.text.trim())
-        } else if (block.type === 'tool-call') {
-          parts.push(`[Tool Call: ${block.name}] ${block.arguments.slice(0, 300)}`)
-        }
-      }
-      if (parts.length > 0) {
-        sections.push(`[Assistant]\n${parts.join('\n')}`)
-      }
-    } else if (event.type === 'tool/result') {
-      const out = event.data.message.content
-        .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-        .map(b => b.text)
-        .join('\n')
-        .trim()
-      if (out.length > 0) {
-        const truncated = out.length > MAX_TOOL_OUTPUT_CHARS
-          ? `${out.slice(0, MAX_TOOL_OUTPUT_CHARS)}... (truncated)`
-          : out
-        sections.push(`[Tool Result${event.data.message.isError ? ' (error)' : ''}]\n${truncated}`)
-      }
-    }
-  }
-
-  if (sections.length === 0) return ''
-
-  let body = sections.join('\n\n')
-  if (body.length > maxChars) {
-    const headBudget = Math.floor(maxChars * 0.25)
-    const tailBudget = maxChars - headBudget - 64
-    body = `${body.slice(0, headBudget)}\n\n[... earlier forked history omitted for length ...]\n\n${body.slice(body.length - tailBudget)}`
-  }
-
-  return [
-    '<forked_conversation_history>',
-    'This session was forked from an earlier conversation at the exact point below.',
-    'Continue naturally from this context without repeating it.',
-    '',
-    body,
-    '</forked_conversation_history>',
-  ].join('\n')
-}
-
-/**
- * Determine whether a seeded/forked DSH session can use native `agy acp`
- * `session/fork` (full-tail fork) or should use seed-replay context (mid-turn
- * fork where later parent turns were discarded).
- */
-export async function resolveForkPlan(
+export async function resolveNativeForkParent(
   ctx: Context,
   bindings: SessionBindingStore,
   options: {
@@ -173,13 +91,11 @@ export async function resolveForkPlan(
     readonly parentSession?: SessionId
     readonly cwd?: string
   },
-): Promise<ForkPlan> {
+): Promise<NativeForkResolution> {
   const { childSessionId, seed, inheritedEventCount, parentSession, cwd } = options
   const cut = inheritedEventCount === undefined ? seed.length : Math.min(seed.length, Number(inheritedEventCount))
-  const fallbackPreamble = formatForkSeedContext(seed, inheritedEventCount)
   const seedMsgIds = extractMessageIds(seed, cut)
 
-  // Candidate parent session ids to check, in priority order.
   const candidateIds: SessionId[] = []
   const seen = new Set<string>([childSessionId])
   const addCandidate = (id: string | undefined): void => {
@@ -199,7 +115,6 @@ export async function resolveForkPlan(
     }
   }
 
-  // Fallback scan over bindings in the same cwd (handles legacy bindings written before firstUserMsgId existed).
   if (candidateIds.length === 0) {
     for (const entry of bindings.listAll()) {
       if (cwd === undefined || entry.binding.cwd === cwd) {
@@ -224,7 +139,6 @@ export async function resolveForkPlan(
     const matched = sharedPrefixLength(seedMsgIds, parentMsgIds)
     if (seedMsgIds.length > 0 && matched < seedMsgIds.length) continue
 
-    // Check whether the parent has any turns/messages AFTER the fork cut.
     const isFullTail = !hasSubstantiveEventsAfter(parentEvents, cut)
     if (
       bestMatch === undefined
@@ -239,16 +153,22 @@ export async function resolveForkPlan(
     }
   }
 
-  if (bestMatch !== undefined && bestMatch.isFullTail) {
+  if (bestMatch === undefined) {
     return {
-      mode: 'native',
-      parentAgySessionId: bestMatch.agySessionId,
-      fallbackPreamble,
+      ok: false,
+      reason: 'Cannot fork: parent session has no bound agy acp conversation.',
+    }
+  }
+
+  if (!bestMatch.isFullTail) {
+    return {
+      ok: false,
+      reason: 'Mid-conversation fork is not supported: agy acp only supports native session/fork from the latest turn.',
     }
   }
 
   return {
-    mode: 'seed-replay',
-    preamble: fallbackPreamble,
+    ok: true,
+    parentAgySessionId: bestMatch.agySessionId,
   }
 }

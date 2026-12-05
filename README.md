@@ -86,7 +86,7 @@ npx @deepseek-ai/dsh web --patch /path/to/dsh-agy-web/cordis.patch.yml
 - **Tool execution**: `tool_call` / `tool_call_update` → DSH `tool/call` & `tool/result` events with step boundaries for the chat & trajectory views.
 - **Interactive approvals**: `session/request_permission` → DSH native `ctx.approval.request()` UI cards (Allow / Reject / Cancel).
 - **Model selection**: Live `availableModels` from `agy acp` populate the DSH Web UI model picker under provider `Antigravity (agy)`; switching models sends `session/set_model` to `agy acp`.
-- **Session resume & fork**: DSH `SessionId` ↔ `agy` `sessionId` bindings are saved atomically in `$DSH_HOME/agy-acp-bindings.json` so resuming a conversation calls `session/resume`. Full-tail forks call `agy acp`'s native `session/fork`; mid-conversation forks automatically start a clean `session/new` seeded with the exact forked prefix context.
+- **Session resume & native fork**: DSH `SessionId` ↔ `agy` `sessionId` bindings are saved atomically in `$DSH_HOME/agy-acp-bindings.json` so resuming calls `session/resume`. Full-tail forks call `agy acp`'s native `session/fork`; mid-conversation forks are explicitly rejected (no prompt-stuffed fake history).
 - **Background task & parallel tool resilience**: Keeps a persistent session-level `session/update` listener for unsolicited post-turn background wakeups, enforces strict DSH v4 step/tool ordering under interleaved parallel tool calls, and incrementally appends external `agy` updates directly to both cold and live idle sessions.
 - **Auto titles & usage**: `session_info_update` titles and `usage_update` / turn token usage are synced into DSH.
 - **Multimodal input**: Text, uploaded images (forwarded as ACP base64 `image` blocks), and file handles.

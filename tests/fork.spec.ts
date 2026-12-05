@@ -90,7 +90,7 @@ function createForkMockAgy(dir: string): string {
 }
 
 describe('AgyAcpAgentFactory fork support', () => {
-  it('uses native session/fork for full-tail forks and seed-replay for mid-conversation forks', async () => {
+  it('supports native full-tail session/fork and explicitly rejects mid-conversation forks', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dsh-agy-fork-'))
     tempDirs.push(dir)
     const mockBin = createForkMockAgy(dir)
@@ -161,55 +161,25 @@ describe('AgyAcpAgentFactory fork support', () => {
         expect(text).not.toContain('<forked_conversation_history>')
       }
 
-      // 2. Mid-conversation fork (at Turn 1 end, discarding Turn 2!) -> MUST use seed-replay with Turn 1 only!
+      // 2. Mid-conversation fork (at Turn 1 end, discarding Turn 2!) -> MUST reject explicitly!
       const midForkId = brandString<SessionId>('session-fork-mid')
       const midSeed = buildForkSeed(parentEvents, turn1End.seq)
-      const midFork = await ctx.agents.create({
+      await expect(ctx.agents.create({
         sessionId: midForkId,
         seed: midSeed,
         inheritedEventCount: SessionLogOffset(turn1End.seq + 1),
         meta: { cwd: dir, isSeeded: true },
         agentOptions: { provider: AGY_PROVIDER_ID, model: 'gemini-4-neon-high' },
-      })
+      })).rejects.toThrow(/Mid-conversation fork is not supported/i)
 
-      midFork.agent.followup(createUserMessage({
-        content: [{ type: 'text', text: 'Branch after turn 1' }],
-        source: { kind: 'user' },
-      }))
-      await midFork.agent.whenIdle()
-
-      const midReply = [...midFork.agent.session.snapshotEvents()]
-        .reverse()
-        .find(e => e.type === 'assistant/message')
-      expect(midReply?.type).toBe('assistant/message')
-      if (midReply?.type === 'assistant/message') {
-        const text = midReply.data.message.content.map(b => b.type === 'text' ? b.text : '').join('')
-        expect(text).toContain('ECHO[acp-new-2]:')
-        expect(text).toContain('<forked_conversation_history>')
-        expect(text).toContain('ALPHA_SECRET')
-        expect(text).not.toContain('BETA_LATER_TURN')
-      }
-
-      // Second prompt in mid-conversation fork must NOT re-send the preamble!
-      midFork.agent.followup(createUserMessage({
-        content: [{ type: 'text', text: 'Follow up in mid fork' }],
-        source: { kind: 'user' },
-      }))
-      await midFork.agent.whenIdle()
-      const midReply2 = [...midFork.agent.session.snapshotEvents()]
-        .reverse()
-        .find(e => e.type === 'assistant/message')
-      if (midReply2?.type === 'assistant/message') {
-        const text = midReply2.data.message.content.map(b => b.type === 'text' ? b.text : '').join('')
-        expect(text).toBe('ECHO[acp-new-2]: Follow up in mid fork')
-      }
+      // Rejected fork must leave no orphan session persisted on disk.
+      expect(await ctx.sessionPersistence.stat(midForkId)).toBeUndefined()
 
       await fullFork.dispose()
-      await midFork.dispose()
       await parent.dispose()
 
-      // Verify BOTH forked sessions pass strict DSH v4 JSONL cold-read validation!
-      for (const id of [parentId, fullForkId, midForkId]) {
+      // Verify parent and native full-tail fork pass strict DSH v4 JSONL cold-read validation!
+      for (const id of [parentId, fullForkId]) {
         const rh = await ctx.sessionPersistence.open(id, 'read')
         const restored = await rh.read()
         await rh.close()
