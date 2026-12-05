@@ -6,8 +6,9 @@ import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import SessionStore, { SESSION_FORMAT_VERSION, Session, type SessionId } from '@deepseek-ai/dsh-session'
 import * as SessionPersistenceJsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
-import { appendUpdatesToSession, replayUpdatesToSession } from '../src/history-sync.js'
-import type { AcpSessionUpdate } from '../src/acp-client.js'
+import { appendUpdatesToSession, replayUpdatesToSession, syncAgyHistory } from '../src/history-sync.js'
+import type { AcpListedSession, AcpSessionUpdate, AgyAcpClient } from '../src/acp-client.js'
+import { SessionBindingStore } from '../src/bindings.js'
 
 const tempDirs: string[] = []
 
@@ -167,6 +168,138 @@ describe('replayUpdatesToSession', () => {
       const restored = await rh.read()
       await rh.close()
       expect(restored.events).toHaveLength(events.length)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+})
+
+describe('syncAgyHistory', () => {
+  it('appends contiguously onto cold sessions without trailing session/end-seed, isolates errors, and catches up same-second writes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-agy-sync-'))
+    tempDirs.push(dir)
+
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionPersistenceJsonl, { root: join(dir, 'sessions') })
+    try {
+      const bindings = new SessionBindingStore(join(dir, 'bindings.json'))
+      const t1 = Date.now() - 10_000
+      const t2 = Date.now() - 5_000
+
+      // Seed an existing cold session whose last persisted event is NOT `session/end-seed`
+      // (simulating a session that had `session/title` / settings events appended after restore).
+      const coldId = brandString<SessionId>('agy-cold-noseed')
+      const coldSession = Session.create(coldId, undefined, {
+        version: SESSION_FORMAT_VERSION,
+        id: coldId,
+        createdAt: t1,
+        cwd: dir,
+        isSeeded: false,
+      })
+      replayUpdatesToSession(
+        coldSession,
+        [
+          { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'First question' } },
+          { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'First answer' } },
+        ],
+        'gemini-4-neon-high',
+        'Cold NoSeed',
+      )
+      // Persist initial events (ends with `session/title`, NOT `session/end-seed`)
+      const wh = await ctx.sessionPersistence.create(coldSession.header)
+      await wh.append(coldSession.snapshotEvents())
+      await wh.flush()
+      await wh.close()
+      bindings.set(coldId, { agySessionId: 'cold-noseed', cwd: dir, updatedAt: t1, syncedAt: t1 })
+
+      // Also seed a session whose last sync happened during the same second as `t2`,
+      // so a late-in-second reply requires quiescence catch-up.
+      const qId = brandString<SessionId>('agy-quiesce')
+      const qSession = Session.create(qId, undefined, {
+        version: SESSION_FORMAT_VERSION,
+        id: qId,
+        createdAt: t2,
+        cwd: dir,
+        isSeeded: false,
+      })
+      replayUpdatesToSession(
+        qSession,
+        [{ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Quick ping' } }],
+        'gemini-4-neon-high',
+        'Quiesce Test',
+      )
+      const qwh = await ctx.sessionPersistence.create(qSession.header)
+      await qwh.append(qSession.snapshotEvents())
+      await qwh.flush()
+      await qwh.close()
+      // Same timestamp as upstream `t2`, synced only 200ms after `t2` (< 2500ms quiescence window)
+      bindings.set(qId, { agySessionId: 'quiesce', cwd: dir, updatedAt: t2, syncedAt: t2 + 200 })
+
+      const listed: AcpListedSession[] = [
+        { sessionId: 'cold-noseed', cwd: dir, title: 'Cold NoSeed', updatedAt: new Date(t2).toISOString() },
+        { sessionId: 'broken-session', cwd: dir, title: 'Broken', updatedAt: new Date(t2 + 1000).toISOString() },
+        { sessionId: 'quiesce', cwd: dir, title: 'Quiesce Test', updatedAt: new Date(t2).toISOString() },
+        { sessionId: 'brand-new', cwd: dir, title: 'Brand New', updatedAt: new Date(t2 + 2000).toISOString() },
+      ]
+
+      const updatesBySession: Record<string, AcpSessionUpdate[]> = {
+        'cold-noseed': [
+          { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'First question' } },
+          { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'First answer' } },
+          { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Second question' } },
+          { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Second answer' } },
+        ],
+        'quiesce': [
+          { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Quick ping' } },
+          { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Late same-second pong!' } },
+        ],
+        'brand-new': [
+          { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Hello new' } },
+          { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hi there' } },
+        ],
+      }
+
+      const fakeClient = {
+        async listSessions() {
+          return { sessions: listed }
+        },
+        async loadSession(sessionId: string, _cwd: string, onUpdate: (u: AcpSessionUpdate) => void) {
+          if (sessionId === 'broken-session') throw new Error('simulated backend read error')
+          for (const u of updatesBySession[sessionId] ?? []) onUpdate(u)
+          return { models: { currentModelId: 'gemini-4-neon-high', availableModels: [] } }
+        },
+        async closeSession() {},
+      } as unknown as AgyAcpClient
+
+      const result = await syncAgyHistory(ctx, {
+        client: fakeClient,
+        bindings,
+        limit: 50,
+        onModelsDiscovered: () => {},
+      })
+
+      expect(result.imported).toBe(1)
+      expect(result.refreshed).toBe(2)
+      expect(result.skipped).toBe(1)
+
+      // Cold session with non-`session/end-seed` tail must cold-read cleanly with contiguous seqs!
+      const rhCold = await ctx.sessionPersistence.open(coldId, 'read')
+      const restoredCold = await rhCold.read()
+      await rhCold.close()
+      expect(restoredCold.events.filter(e => e.type === 'user/message')).toHaveLength(2)
+
+      // Quiescence catch-up session must now contain the late same-second assistant reply!
+      const rhQ = await ctx.sessionPersistence.open(qId, 'read')
+      const restoredQ = await rhQ.read()
+      await rhQ.close()
+      expect(restoredQ.events.some(e => e.type === 'assistant/message')).toBe(true)
+
+      // Brand-new session after the broken session must have been imported despite the earlier failure!
+      const rhNew = await ctx.sessionPersistence.open(brandString<SessionId>('agy-brand-new'), 'read')
+      const restoredNew = await rhNew.read()
+      await rhNew.close()
+      expect(restoredNew.events.filter(e => e.type === 'user/message')).toHaveLength(1)
     } finally {
       await ctx.fiber.dispose()
     }

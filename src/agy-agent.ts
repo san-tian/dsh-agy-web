@@ -687,6 +687,11 @@ export class AgyAcpAgent implements Agent, LiveSessionIngestor {
     return this.phase.kind === 'running' || this.backgroundTurn !== undefined ? 'running' : 'idle'
   }
 
+  /** True when this agent already holds a live persistent ACP stream on `deps.client`. */
+  get hasActiveAcpStream(): boolean {
+    return this.boundAcpSessionId !== undefined
+  }
+
   /** Clean up persistent ACP listeners & any open background turn on agent disposal. */
   disposeAcpListeners(): void {
     this.closeBackgroundTurn({ kind: 'aborted', reason: { kind: 'disposed' } })
@@ -961,11 +966,13 @@ export class AgyAcpAgent implements Agent, LiveSessionIngestor {
 
   private touchBindingTimestamp(): void {
     if (this.agySessionId === undefined) return
+    const now = Date.now()
     const firstUserMsgId = extractFirstUserMsgId(this.session.snapshotEvents())
     this.deps.bindings.set(this.id, {
       agySessionId: this.agySessionId,
       cwd: this.session.header.cwd ?? process.cwd(),
-      updatedAt: Date.now(),
+      updatedAt: now,
+      syncedAt: now,
       ...(firstUserMsgId === undefined ? {} : { firstUserMsgId }),
     })
   }

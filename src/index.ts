@@ -95,7 +95,7 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
     processPerSession: z.boolean().default(false),
     probeModelsOnStartup: z.boolean().default(true),
     syncHistoryOnStartup: z.boolean().default(true),
-    syncHistoryLimit: z.number().step(1).min(0).default(30),
+    syncHistoryLimit: z.number().step(1).min(0).default(100),
     syncHistoryIntervalMs: z.number().step(1).min(0).default(15_000),
     bindingsPath: z.string(),
   }) as z<Partial<Config>, Config>
@@ -142,8 +142,9 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
     ctx.effect(() => ctx.llm.registerAdapter([AGY_PROVIDER_ID], this.llmAdapter), 'agyAcp.registerLlmAdapter()')
     ctx.effect(() => ctx.agents.setFactory(this), 'agyAcp.setFactory()')
 
+    const willSyncHistory = this.config.syncHistoryOnStartup && this.config.syncHistoryLimit > 0
     let historySyncTriggered = false
-    if (this.config.syncHistoryOnStartup && this.config.syncHistoryLimit > 0) {
+    if (willSyncHistory) {
       ctx.inject(['sessionPersistence', 'workspaceRegistry', 'sessionProjectionCache'], () => {
         if (historySyncTriggered) return
         historySyncTriggered = true
@@ -159,10 +160,23 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
       })
     }
 
-    if (this.config.probeModelsOnStartup && !historySyncTriggered) {
-      void this.probeModels().catch((error: unknown) => {
-        ctx.logger.warn(`[agy-acp] startup model probe failed (will retry on first session): ${errorChain(error)}`)
-      })
+    if (this.config.probeModelsOnStartup) {
+      if (!willSyncHistory) {
+        void this.probeModels().catch((error: unknown) => {
+          ctx.logger.warn(`[agy-acp] startup model probe failed (will retry on first session): ${errorChain(error)}`)
+        })
+      } else {
+        // Defer briefly so full DSH runtimes (which mount persistence/workspace)
+        // discover models during startup history sync without creating an empty
+        // probe session, while minimal runtimes still populate the catalog.
+        const probeTimer = setTimeout(() => {
+          if (historySyncTriggered || !this.isActive()) return
+          void this.probeModels().catch((error: unknown) => {
+            ctx.logger.warn(`[agy-acp] startup model probe failed (will retry on first session): ${errorChain(error)}`)
+          })
+        }, 25)
+        probeTimer.unref()
+      }
     }
   }
 
@@ -185,6 +199,7 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
       client: this.client,
       bindings: this.bindings,
       limit: this.config.syncHistoryLimit,
+      discoverModels: isStartup && this.config.probeModelsOnStartup,
       getLiveIngestor: id => this.liveAgentMap.get(id),
       onModelsDiscovered: (models, currentModelId) => this.handleModelsDiscovered(models, currentModelId),
     })
