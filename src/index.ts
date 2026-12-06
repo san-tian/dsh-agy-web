@@ -31,7 +31,7 @@ import { AgyAcpAgent } from './agy-agent.js'
 import { AGY_PROVIDER_ID, AgyLlmAdapter } from './agy-llm-adapter.js'
 import { SessionBindingStore } from './bindings.js'
 import { extractFirstUserMsgId, resolveNativeForkParent } from './fork.js'
-import { syncAgyHistory } from './history-sync.js'
+import { createAgySyncTracker, syncAgyHistory } from './history-sync.js'
 import { inboxProjectionDefinition, type InboxProjectionState } from './inbox.js'
 
 export { AgyAcpClient } from './acp-client.js'
@@ -104,7 +104,9 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
   private readonly runtime: { ctx: Context }
   private readonly llmAdapter = new AgyLlmAdapter()
   private readonly bindings: SessionBindingStore
+  private readonly acpArgs: string[]
   private readonly client: AgyAcpClient
+  private readonly syncTracker = createAgySyncTracker()
   private readonly teardownAbort = new AbortController()
   private readonly liveAgents = new Set<() => Promise<void>>()
   private readonly liveAgentMap = new Map<SessionId, AgyAcpAgent>()
@@ -125,9 +127,10 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
     if (this.config.dangerouslySkipPermissions) acpArgs.push('--dangerously-skip-permissions')
     if (this.config.processPerSession) acpArgs.push('--process-per-session')
 
+    this.acpArgs = acpArgs
     this.client = new AgyAcpClient({
       binary: this.config.agyBinary,
-      args: acpArgs,
+      args: this.acpArgs,
       logger: ctx.logger,
     })
   }
@@ -196,7 +199,13 @@ export class AgyAcpAgentFactory extends Service implements AgentFactory {
     const ctx = this.runtime.ctx
     if (!this.isActive()) return
     const result = await syncAgyHistory(ctx, {
-      client: this.client,
+      createSyncClient: () => new AgyAcpClient({
+        binary: this.config.agyBinary,
+        args: this.acpArgs,
+        logger: ctx.logger,
+      }),
+      tracker: this.syncTracker,
+      forceFullScan: isStartup,
       bindings: this.bindings,
       limit: this.config.syncHistoryLimit,
       discoverModels: isStartup && this.config.probeModelsOnStartup,

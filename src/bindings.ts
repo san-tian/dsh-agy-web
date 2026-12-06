@@ -14,6 +14,10 @@ export interface SessionBinding {
   readonly updatedAt: number
   /** Wall-clock ms when history-sync last fetched updates from `agy`, used to avoid 1s timestamp truncation races. */
   readonly syncedAt?: number
+  /** Snapshot of `<agySessionId>.db` (+ `-wal`) mtime/size on disk at last sync, used to detect external writes reliably despite `agy acp`'s in-memory summary cache. */
+  readonly diskSig?: string
+  /** Last synced upstream title from `agy`, used to detect renames without new messages. */
+  readonly title?: string
   /** First human user/message id recorded in this DSH session, used for O(1) fork parent resolution. */
   readonly firstUserMsgId?: string
 }
@@ -77,6 +81,8 @@ export class SessionBindingStore {
             cwd: candidate.cwd,
             updatedAt: typeof candidate.updatedAt === 'number' ? candidate.updatedAt : Date.now(),
             ...(typeof candidate.syncedAt === 'number' ? { syncedAt: candidate.syncedAt } : {}),
+            ...(typeof candidate.diskSig === 'string' ? { diskSig: candidate.diskSig } : {}),
+            ...(typeof candidate.title === 'string' ? { title: candidate.title } : {}),
             ...(typeof candidate.firstUserMsgId === 'string' ? { firstUserMsgId: candidate.firstUserMsgId } : {}),
           })
         }

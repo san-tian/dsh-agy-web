@@ -58,7 +58,7 @@ import { AGY_PROVIDER_ID, type AgyLlmAdapter } from './agy-llm-adapter.js'
 import { AssistantStreamAttempt } from './assistant-stream.js'
 import type { SessionBindingStore } from './bindings.js'
 import { extractFirstUserMsgId } from './fork.js'
-import { appendUpdatesToSession, type LiveSessionIngestor } from './history-sync.js'
+import { appendUpdatesToSession, getConversationDiskSig, type LiveSessionIngestor } from './history-sync.js'
 import { AgyInbox, type InboxProjectionState } from './inbox.js'
 
 export interface AgyAgentProjections {
@@ -967,12 +967,17 @@ export class AgyAcpAgent implements Agent, LiveSessionIngestor {
   private touchBindingTimestamp(): void {
     if (this.agySessionId === undefined) return
     const now = Date.now()
+    const prev = this.deps.bindings.get(this.id)
     const firstUserMsgId = extractFirstUserMsgId(this.session.snapshotEvents())
+    const diskSig = getConversationDiskSig(this.agySessionId)
+    const title = this.lastKnownTitle ?? prev?.title
     this.deps.bindings.set(this.id, {
       agySessionId: this.agySessionId,
       cwd: this.session.header.cwd ?? process.cwd(),
       updatedAt: now,
       syncedAt: now,
+      ...(diskSig === undefined ? {} : { diskSig }),
+      ...(title === undefined ? {} : { title }),
       ...(firstUserMsgId === undefined ? {} : { firstUserMsgId }),
     })
   }

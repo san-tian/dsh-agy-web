@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -6,7 +6,12 @@ import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import SessionStore, { SESSION_FORMAT_VERSION, Session, type SessionId } from '@deepseek-ai/dsh-session'
 import * as SessionPersistenceJsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
-import { appendUpdatesToSession, replayUpdatesToSession, syncAgyHistory } from '../src/history-sync.js'
+import {
+  appendUpdatesToSession,
+  createAgySyncTracker,
+  replayUpdatesToSession,
+  syncAgyHistory,
+} from '../src/history-sync.js'
 import type { AcpListedSession, AcpSessionUpdate, AgyAcpClient } from '../src/acp-client.js'
 import { SessionBindingStore } from '../src/bindings.js'
 
@@ -300,6 +305,146 @@ describe('syncAgyHistory', () => {
       const restoredNew = await rhNew.read()
       await rhNew.close()
       expect(restoredNew.events.filter(e => e.type === 'user/message')).toHaveLength(1)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('uses disk mtime/size change detection with ephemeral ACP readers (0 spawns when idle, fresh catch-up on .db-wal growth and title renames)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-agy-disk-'))
+    tempDirs.push(dir)
+
+    const agyDataDir = join(dir, 'agy-data')
+    const convDir = join(agyDataDir, 'conversations')
+    mkdirSync(convDir, { recursive: true })
+    const dbPath = join(convDir, 'sess-1.db')
+    const walPath = join(convDir, 'sess-1.db-wal')
+    const emptyDbPath = join(convDir, 'empty-probe.db')
+    const summariesWalPath = join(agyDataDir, 'conversation_summaries.db-wal')
+    writeFileSync(dbPath, 'initial-db-bytes')
+    writeFileSync(emptyDbPath, 'empty-probe-bytes')
+    writeFileSync(summariesWalPath, 'summaries-v1')
+
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionPersistenceJsonl, { root: join(dir, 'sessions') })
+    try {
+      const bindings = new SessionBindingStore(join(dir, 'bindings.json'))
+      const tracker = createAgySyncTracker()
+
+      let spawns = 0
+      let disposes = 0
+      let currentTitle = 'Initial Title'
+      const fixedUpdatedAt = new Date(Date.now() - 10_000).toISOString()
+      let currentUpdates: AcpSessionUpdate[] = [
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Hello external agy' } },
+      ]
+
+      const createSyncClient = (): AgyAcpClient => {
+        spawns += 1
+        return {
+          async listSessions() {
+            return {
+              sessions: [
+                { sessionId: 'sess-1', cwd: dir, title: currentTitle, updatedAt: fixedUpdatedAt },
+              ],
+            }
+          },
+          async loadSession(_id: string, _cwd: string, onUpdate: (u: AcpSessionUpdate) => void) {
+            for (const u of currentUpdates) onUpdate(u)
+            return { models: { currentModelId: 'gemini-4-neon-high', availableModels: [] } }
+          },
+          async closeSession() {},
+          async dispose() {
+            disposes += 1
+          },
+        } as unknown as AgyAcpClient
+      }
+
+      // Tick 1 (startup): spawns 1 ephemeral client, imports sess-1, records empty-probe.db as empty
+      const r1 = await syncAgyHistory(ctx, {
+        createSyncClient,
+        agyDataDir,
+        tracker,
+        forceFullScan: true,
+        bindings,
+        limit: 50,
+        onModelsDiscovered: () => {},
+      })
+      expect(r1.imported).toBe(1)
+      expect(spawns).toBe(1)
+      expect(disposes).toBe(1)
+
+      // Tick 2 (idle): nothing changed on disk -> 0 ephemeral clients spawned!
+      const r2 = await syncAgyHistory(ctx, {
+        createSyncClient,
+        agyDataDir,
+        tracker,
+        forceFullScan: false,
+        bindings,
+        limit: 50,
+        onModelsDiscovered: () => {},
+      })
+      expect(r2.listed).toBe(0)
+      expect(spawns).toBe(1)
+
+      // Tick 3: external `agy` appends assistant reply into sess-1.db-wal (even with identical updatedAt!)
+      currentUpdates = [
+        ...currentUpdates,
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Full external reply!' } },
+      ]
+      writeFileSync(walPath, 'wal-data-after-assistant-reply-12345')
+
+      const r3 = await syncAgyHistory(ctx, {
+        createSyncClient,
+        agyDataDir,
+        tracker,
+        forceFullScan: false,
+        bindings,
+        limit: 50,
+        onModelsDiscovered: () => {},
+      })
+      expect(r3.refreshed).toBe(1)
+      expect(spawns).toBe(2)
+      expect(disposes).toBe(2)
+
+      // Tick 4: user renames the session in `agy` (touches conversation_summaries.db-wal, no new messages)
+      currentTitle = 'Renamed Short Title'
+      writeFileSync(summariesWalPath, 'summaries-v2-renamed-title')
+
+      const r4 = await syncAgyHistory(ctx, {
+        createSyncClient,
+        agyDataDir,
+        tracker,
+        forceFullScan: false,
+        bindings,
+        limit: 50,
+        onModelsDiscovered: () => {},
+      })
+      expect(r4.refreshed).toBe(1)
+      expect(spawns).toBe(3)
+      expect(disposes).toBe(3)
+
+      // Tick 5 (idle again): 0 ephemeral clients spawned!
+      const r5 = await syncAgyHistory(ctx, {
+        createSyncClient,
+        agyDataDir,
+        tracker,
+        forceFullScan: false,
+        bindings,
+        limit: 50,
+        onModelsDiscovered: () => {},
+      })
+      expect(r5.listed).toBe(0)
+      expect(spawns).toBe(3)
+
+      // Verify persisted DSH session has both the external assistant reply AND the renamed title
+      const rh = await ctx.sessionPersistence.open(brandString<SessionId>('agy-sess-1'), 'read')
+      const restored = await rh.read()
+      await rh.close()
+      expect(restored.events.some(e => e.type === 'assistant/message')).toBe(true)
+      const titles = restored.events.filter(e => e.type === 'session/title').map(e => e.data.title)
+      expect(titles.at(-1)).toBe('Renamed Short Title')
     } finally {
       await ctx.fiber.dispose()
     }

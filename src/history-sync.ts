@@ -15,8 +15,10 @@
  *   after creating or updating a cold session.
  */
 
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync, statSync } from 'node:fs'
 import { createHash } from 'node:crypto'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import {
@@ -60,8 +62,101 @@ export interface LiveSessionIngestor {
   ): Promise<boolean>
 }
 
+export interface AgySyncTracker {
+  lastSummariesSig?: string
+  readonly emptyDiskSigs: Map<string, string>
+}
+
+export function createAgySyncTracker(): AgySyncTracker {
+  return { emptyDiskSigs: new Map() }
+}
+
+export function defaultAgyDataDir(): string {
+  return process.env.AGY_DATA_DIR ?? join(homedir(), '.gemini', 'antigravity-cli')
+}
+
+function statFilePairSignature(mainPath: string, walPath: string): string | undefined {
+  let mainMtime = 0
+  let mainSize = 0
+  let found = false
+  try {
+    const st = statSync(mainPath)
+    mainMtime = st.mtimeMs
+    mainSize = st.size
+    found = true
+  } catch {
+    // Missing main file.
+  }
+  let walMtime = 0
+  let walSize = 0
+  try {
+    const st = statSync(walPath)
+    walMtime = st.mtimeMs
+    walSize = st.size
+    found = true
+  } catch {
+    // No active WAL file.
+  }
+  if (!found) return undefined
+  return `${Math.trunc(Math.max(mainMtime, walMtime))}:${mainSize + walSize}`
+}
+
+/** Return the current mtime/size signature of an `agy` conversation's SQLite files on disk. */
+export function getConversationDiskSig(agySessionId: string, agyDataDir = defaultAgyDataDir()): string | undefined {
+  const base = join(agyDataDir, 'conversations', `${agySessionId}.db`)
+  return statFilePairSignature(base, `${base}-wal`)
+}
+
+interface DiskSnapshot {
+  readonly conversations: Map<string, string>
+  readonly summariesSig: string | undefined
+}
+
+function scanAgyDiskSnapshot(agyDataDir: string): DiskSnapshot | undefined {
+  const convDir = join(agyDataDir, 'conversations')
+  if (!existsSync(convDir)) return undefined
+
+  const conversations = new Map<string, string>()
+  try {
+    const entries = readdirSync(convDir)
+    for (const name of entries) {
+      if (!name.endsWith('.db')) continue
+      const sessionId = name.slice(0, -3)
+      if (sessionId.length === 0) continue
+      const fullPath = join(convDir, name)
+      const sig = statFilePairSignature(fullPath, `${fullPath}-wal`)
+      if (sig !== undefined) {
+        conversations.set(sessionId, sig)
+      }
+    }
+  } catch {
+    return undefined
+  }
+
+  const summariesBase = join(agyDataDir, 'conversation_summaries.db')
+  const summariesSig = statFilePairSignature(summariesBase, `${summariesBase}-wal`)
+  return { conversations, summariesSig }
+}
+
 export interface HistorySyncOptions {
-  readonly client: AgyAcpClient
+  /** Shared ACP client (used when `createSyncClient` is not provided). */
+  readonly client?: AgyAcpClient
+  /**
+   * Factory creating a fresh short-lived `AgyAcpClient` per sync batch.
+   *
+   * `agy acp` caches conversation summaries and loaded cascades in memory for
+   * the lifetime of the process and never reloads external writes from SQLite.
+   * Using an ephemeral client (spawned only when disk files actually change)
+   * guarantees 100% fresh reads, zero stale cache, zero idle CPU, and zero
+   * interference with interactive sessions.
+   */
+  readonly createSyncClient?: () => AgyAcpClient
+  /** Path to Antigravity's data directory containing `conversations/*.db`. */
+  readonly agyDataDir?: string
+  /** Persistent in-memory tracker across periodic sync ticks. */
+  readonly tracker?: AgySyncTracker
+  /** Force a full sync scan even when no disk changes were detected (e.g. startup). */
+  readonly forceFullScan?: boolean
   readonly bindings: SessionBindingStore
   readonly limit: number
   /** When true (startup), fall back to briefly resuming one idle session to discover models if all sessions were up-to-date. */
@@ -504,8 +599,9 @@ export function appendUpdatesToSession(
 
   flushAssistantStep(true)
 
-  // Update title only if new content exists (or title changed) and user hasn't manually renamed.
-  if (title !== undefined && !existing.hasUserTitle && (appendedAny || existing.currentTitle === undefined)) {
+  // Update title whenever upstream title changed (including renames without new messages),
+  // unless the user manually renamed the session inside DSH Web.
+  if (title !== undefined && !existing.hasUserTitle) {
     const normalized = truncateTitleUtf8(title.replace(/\s+/g, ' ').trim(), 80)
     if (normalized.length > 0 && normalized !== existing.currentTitle) {
       if (firstHumanUserSeq !== undefined) {
@@ -624,224 +720,316 @@ export async function syncAgyHistory(ctx: Context, options: HistorySyncOptions):
     return { listed: 0, imported: 0, refreshed: 0, skipped: 0, modelsDiscovered: false }
   }
 
-  const sessions = await listAllAgySessions(options.client, options.limit)
+  const useDiskScan = options.agyDataDir !== undefined || options.createSyncClient !== undefined
+  const agyDataDir = options.agyDataDir ?? defaultAgyDataDir()
+  const diskSnapshot = useDiskScan ? scanAgyDiskSnapshot(agyDataDir) : undefined
+  const tracker = options.tracker
+
+  // Fast path: when we have a local Antigravity conversations directory and
+  // nothing on disk changed since the previous tick, avoid spawning `agy acp`
+  // or making any RPCs at all (~0% idle CPU, zero stale in-memory cache).
+  if (diskSnapshot !== undefined && !options.forceFullScan) {
+    let anyDirty = diskSnapshot.summariesSig !== tracker?.lastSummariesSig
+    if (!anyDirty) {
+      const now = Date.now()
+      for (const [agyId, sig] of diskSnapshot.conversations.entries()) {
+        const boundDshId = options.bindings.findByAgySessionId(agyId)
+        if (boundDshId !== undefined) {
+          const binding = options.bindings.get(boundDshId)
+          if (binding?.diskSig !== sig) {
+            anyDirty = true
+            break
+          }
+          if (
+            binding?.syncedAt !== undefined
+            && binding.syncedAt < binding.updatedAt + SYNC_QUIESCENCE_MS
+            && now >= binding.updatedAt + SYNC_QUIESCENCE_MS
+          ) {
+            anyDirty = true
+            break
+          }
+        } else if (tracker?.emptyDiskSigs.get(agyId) !== sig) {
+          anyDirty = true
+          break
+        }
+      }
+    }
+    if (!anyDirty) {
+      return { listed: 0, imported: 0, refreshed: 0, skipped: 0, modelsDiscovered: false }
+    }
+  }
+
+  const ephemeralClient = options.createSyncClient?.()
+  const client = ephemeralClient ?? options.client
+  if (client === undefined) {
+    return { listed: 0, imported: 0, refreshed: 0, skipped: 0, modelsDiscovered: false }
+  }
+
   let imported = 0
   let refreshed = 0
   let skipped = 0
   let modelsDiscovered = false
+  let listedCount = 0
 
-  for (const item of sessions) {
-    try {
-      const alreadyBoundId = options.bindings.findByAgySessionId(item.sessionId)
-      const dshSessionId = brandString<SessionId>(alreadyBoundId ?? `agy-${item.sessionId}`)
-      const resolvedCwd = item.cwd !== undefined && existsSync(item.cwd) ? item.cwd : process.cwd()
-      const upstreamUpdatedAt = parseTimestamp(item.updatedAt)
+  try {
+    const sessions = await listAllAgySessions(client, options.limit)
+    listedCount = sessions.length
 
-      const existing = await persistence.stat(dshSessionId)
-      const binding = options.bindings.get(dshSessionId)
-      const liveSession = ctx.get('sessions')?.get(dshSessionId)
-      const liveAgent = ctx.get('agents')?.get(dshSessionId)
-      const liveIngestor = options.getLiveIngestor?.(dshSessionId)
-
-      // Skip if DSH itself is actively driving a turn or already holds a live
-      // persistent ACP stream for this session (calling `session/close` on an
-      // active ACP stream would sever it inside `agy acp`).
-      if ((liveAgent !== undefined && liveAgent.status === 'running') || liveIngestor?.hasActiveAcpStream) {
-        skipped += 1
-        continue
-      }
-
-      const lastRecordedUpdatedAt = binding?.updatedAt ?? existing?.header.createdAt ?? 0
-      const now = Date.now()
-      // `agy acp` reports `updatedAt` with 1-second granularity. If our last
-      // sync ran during the same second as `upstreamUpdatedAt`, run one final
-      // catch-up sync after the quiescence window so late-in-second messages
-      // are never missed.
-      const needsQuiescenceCatchUp = binding !== undefined
-        && binding.syncedAt !== undefined
-        && binding.syncedAt < upstreamUpdatedAt + SYNC_QUIESCENCE_MS
-        && now >= upstreamUpdatedAt + SYNC_QUIESCENCE_MS
-
-      const isStale = existing !== undefined
-        && (upstreamUpdatedAt > lastRecordedUpdatedAt || needsQuiescenceCatchUp)
-
-      if (existing !== undefined && !isStale) {
-        await ensureWorkspaceAttached(ctx, existing.header.cwd ?? resolvedCwd, dshSessionId)
-        if (liveSession === undefined) {
-          await warmExistingProjectionCache(ctx, dshSessionId)
+    if (diskSnapshot !== undefined && tracker !== undefined) {
+      const listedIds = new Set(sessions.map(s => s.sessionId))
+      for (const [agyId, sig] of diskSnapshot.conversations.entries()) {
+        if (!listedIds.has(agyId)) {
+          tracker.emptyDiskSigs.set(agyId, sig)
+        } else {
+          tracker.emptyDiskSigs.delete(agyId)
         }
-        skipped += 1
-        continue
       }
+    }
 
-      const updates: AcpSessionUpdate[] = []
-      let modelId = 'gemini-4-neon-high'
-      const syncStartedAt = Date.now()
+    for (const item of sessions) {
       try {
-        const loaded = await options.client.loadSession(item.sessionId, resolvedCwd, (update) => {
-          updates.push(update)
-        })
-        if (loaded.models?.availableModels !== undefined && loaded.models.availableModels.length > 0) {
-          options.onModelsDiscovered(loaded.models.availableModels, loaded.models.currentModelId)
-          modelsDiscovered = true
-        }
-        if (loaded.models?.currentModelId !== undefined && loaded.models.currentModelId.length > 0) {
-          modelId = loaded.models.currentModelId
-        }
-      } catch (error: unknown) {
-        ctx.logger.warn(`[agy-acp] skipping agy session "${item.sessionId}" (load failed): ${errorChain(error)}`)
-        skipped += 1
-        continue
-      } finally {
-        await options.client.closeSession(item.sessionId)
-      }
+        const alreadyBoundId = options.bindings.findByAgySessionId(item.sessionId)
+        const dshSessionId = brandString<SessionId>(alreadyBoundId ?? `agy-${item.sessionId}`)
+        const resolvedCwd = item.cwd !== undefined && existsSync(item.cwd) ? item.cwd : process.cwd()
+        const upstreamUpdatedAt = parseTimestamp(item.updatedAt)
 
-      // Case 1: Session is LIVE and idle inside DSH -> append delta directly to the live session!
-      if (liveSession !== undefined) {
-        if (liveIngestor === undefined) {
+        const existing = await persistence.stat(dshSessionId)
+        const binding = options.bindings.get(dshSessionId)
+        const liveSession = ctx.get('sessions')?.get(dshSessionId)
+        const liveAgent = ctx.get('agents')?.get(dshSessionId)
+        const liveIngestor = options.getLiveIngestor?.(dshSessionId)
+
+        // Skip if DSH itself is actively driving a turn. When sharing the
+        // interactive client (no ephemeral reader), also skip sessions with an
+        // active ACP stream so `session/close` cannot sever them.
+        if (
+          (liveAgent !== undefined && liveAgent.status === 'running')
+          || (ephemeralClient === undefined && liveIngestor?.hasActiveAcpStream)
+        ) {
           skipped += 1
           continue
         }
-        const changed = await liveIngestor.ingestExternalUpdates(updates, modelId, item.title)
-        const firstUserMsgId = extractFirstUserMsgId(liveSession.snapshotEvents())
-        options.bindings.set(dshSessionId, {
-          agySessionId: item.sessionId,
-          cwd: resolvedCwd,
-          updatedAt: upstreamUpdatedAt,
-          syncedAt: syncStartedAt,
-          ...(firstUserMsgId === undefined ? {} : { firstUserMsgId }),
-        })
-        if (changed) refreshed += 1
-        else skipped += 1
-        continue
-      }
 
-      // Case 2: Session already exists on disk (COLD) -> strictly append delta events!
-      if (existing !== undefined) {
-        let handle
-        try {
-          handle = await persistence.open(dshSessionId, 'write')
-        } catch {
-          // Another writer (e.g. concurrent browser open) claimed it; retry next tick.
-          skipped += 1
-          continue
-        }
-        let changed = false
-        let firstUserMsgId: string | undefined
-        try {
-          const restored = await handle.read()
-          const persistedCount = restored.events.length
-          const closers = interruptedTurnClosers(restored.events)
-          const seed = closers.length > 0 ? [...restored.events, ...closers] : restored.events
-          const working = Session.fromRestore(
-            dshSessionId,
-            seed,
-            handle.header,
-            handle.inheritedEventCount,
-            restored.eventState,
-          )
-          changed = appendUpdatesToSession(working, updates, modelId, item.title)
-          firstUserMsgId = extractFirstUserMsgId(working.snapshotEvents())
-          if (changed) {
-            // Slice from `persistedCount` (NOT `working.snapshotEvents().length`),
-            // so any `interruptedTurnClosers` or `session/end-seed` synthesized
-            // by `Session.fromRestore` are written contiguously without a seq gap.
-            const suffix = working.snapshotEvents(SessionLogOffset(persistedCount))
-            if (suffix.length > 0) {
-              await handle.append(suffix)
-              await handle.flush()
-            }
-            warmProjectionCache(ctx, working, handle.inheritedEventCount)
+        // Snapshot disk signature BEFORE `loadSession` so any concurrent write
+        // during load will still differ on the next poll tick and be caught up.
+        const diskSigBefore = useDiskScan ? getConversationDiskSig(item.sessionId, agyDataDir) : undefined
+        const diskChanged = diskSigBefore !== undefined && binding?.diskSig !== diskSigBefore
+        const titleChanged = item.title !== undefined
+          && item.title.trim().length > 0
+          && binding?.title !== item.title
+
+        const lastRecordedUpdatedAt = binding?.updatedAt ?? existing?.header.createdAt ?? 0
+        const now = Date.now()
+        // `agy acp` reports `updatedAt` with 1-second granularity. If our last
+        // sync ran during the same second as `upstreamUpdatedAt`, run one final
+        // catch-up sync after the quiescence window so late-in-second messages
+        // are never missed.
+        const needsQuiescenceCatchUp = binding !== undefined
+          && binding.syncedAt !== undefined
+          && binding.syncedAt < upstreamUpdatedAt + SYNC_QUIESCENCE_MS
+          && now >= upstreamUpdatedAt + SYNC_QUIESCENCE_MS
+
+        const isStale = existing !== undefined
+          && (diskChanged || titleChanged || upstreamUpdatedAt > lastRecordedUpdatedAt || needsQuiescenceCatchUp)
+
+        if (existing !== undefined && !isStale) {
+          await ensureWorkspaceAttached(ctx, existing.header.cwd ?? resolvedCwd, dshSessionId)
+          if (liveSession === undefined) {
+            await warmExistingProjectionCache(ctx, dshSessionId)
           }
+          skipped += 1
+          continue
+        }
+
+        const updates: AcpSessionUpdate[] = []
+        let modelId = 'gemini-4-neon-high'
+        const syncStartedAt = Date.now()
+        try {
+          const loaded = await client.loadSession(item.sessionId, resolvedCwd, (update) => {
+            updates.push(update)
+          })
+          if (loaded.models?.availableModels !== undefined && loaded.models.availableModels.length > 0) {
+            options.onModelsDiscovered(loaded.models.availableModels, loaded.models.currentModelId)
+            modelsDiscovered = true
+          }
+          if (loaded.models?.currentModelId !== undefined && loaded.models.currentModelId.length > 0) {
+            modelId = loaded.models.currentModelId
+          }
+        } catch (error: unknown) {
+          ctx.logger.warn(`[agy-acp] skipping agy session "${item.sessionId}" (load failed): ${errorChain(error)}`)
+          skipped += 1
+          continue
+        } finally {
+          await client.closeSession(item.sessionId)
+        }
+
+        // Case 1: Session is LIVE and idle inside DSH -> append delta directly to the live session!
+        if (liveSession !== undefined) {
+          if (liveIngestor === undefined) {
+            skipped += 1
+            continue
+          }
+          const changed = await liveIngestor.ingestExternalUpdates(updates, modelId, item.title)
+          const firstUserMsgId = extractFirstUserMsgId(liveSession.snapshotEvents())
+          options.bindings.set(dshSessionId, {
+            agySessionId: item.sessionId,
+            cwd: resolvedCwd,
+            updatedAt: upstreamUpdatedAt,
+            syncedAt: syncStartedAt,
+            ...(diskSigBefore === undefined ? {} : { diskSig: diskSigBefore }),
+            ...(item.title === undefined ? {} : { title: item.title }),
+            ...(firstUserMsgId === undefined ? {} : { firstUserMsgId }),
+          })
+          if (changed) refreshed += 1
+          else skipped += 1
+          continue
+        }
+
+        // Case 2: Session already exists on disk (COLD) -> strictly append delta events!
+        if (existing !== undefined) {
+          let handle
+          try {
+            handle = await persistence.open(dshSessionId, 'write')
+          } catch {
+            // Another writer (e.g. concurrent browser open) claimed it; retry next tick.
+            skipped += 1
+            continue
+          }
+          let changed = false
+          let firstUserMsgId: string | undefined
+          try {
+            const restored = await handle.read()
+            const persistedCount = restored.events.length
+            const closers = interruptedTurnClosers(restored.events)
+            const seed = closers.length > 0 ? [...restored.events, ...closers] : restored.events
+            const working = Session.fromRestore(
+              dshSessionId,
+              seed,
+              handle.header,
+              handle.inheritedEventCount,
+              restored.eventState,
+            )
+            changed = appendUpdatesToSession(working, updates, modelId, item.title)
+            firstUserMsgId = extractFirstUserMsgId(working.snapshotEvents())
+            if (changed) {
+              // Slice from `persistedCount` (NOT `working.snapshotEvents().length`),
+              // so any `interruptedTurnClosers` or `session/end-seed` synthesized
+              // by `Session.fromRestore` are written contiguously without a seq gap.
+              const suffix = working.snapshotEvents(SessionLogOffset(persistedCount))
+              if (suffix.length > 0) {
+                await handle.append(suffix)
+                await handle.flush()
+              }
+              warmProjectionCache(ctx, working, handle.inheritedEventCount)
+            }
+          } finally {
+            await handle.close()
+          }
+          options.bindings.set(dshSessionId, {
+            agySessionId: item.sessionId,
+            cwd: resolvedCwd,
+            updatedAt: upstreamUpdatedAt,
+            syncedAt: syncStartedAt,
+            ...(diskSigBefore === undefined ? {} : { diskSig: diskSigBefore }),
+            ...(item.title === undefined ? {} : { title: item.title }),
+            ...(firstUserMsgId === undefined ? {} : { firstUserMsgId }),
+          })
+          await ensureWorkspaceAttached(ctx, existing.header.cwd ?? resolvedCwd, dshSessionId)
+          if (changed) refreshed += 1
+          else skipped += 1
+          continue
+        }
+
+        // Case 3: Brand-new historical `agy` session -> create, persist, warm title cache, attach workspace!
+        const independent = Session.create(dshSessionId, undefined, {
+          version: SESSION_FORMAT_VERSION,
+          id: dshSessionId,
+          createdAt: upstreamUpdatedAt,
+          cwd: resolvedCwd,
+          isSeeded: false,
+        })
+
+        const populated = appendUpdatesToSession(independent, updates, modelId, item.title)
+        if (!populated) {
+          if (diskSigBefore !== undefined) {
+            tracker?.emptyDiskSigs.set(item.sessionId, diskSigBefore)
+          }
+          skipped += 1
+          continue
+        }
+
+        const handle = await persistence.create(independent.header)
+        try {
+          const events = independent.snapshotEvents()
+          if (events.length > 0) {
+            await handle.append(events)
+          }
+          await handle.flush()
         } finally {
           await handle.close()
         }
+
+        warmProjectionCache(ctx, independent)
+
+        const firstUserMsgId = extractFirstUserMsgId(independent.snapshotEvents())
         options.bindings.set(dshSessionId, {
           agySessionId: item.sessionId,
           cwd: resolvedCwd,
           updatedAt: upstreamUpdatedAt,
           syncedAt: syncStartedAt,
+          ...(diskSigBefore === undefined ? {} : { diskSig: diskSigBefore }),
+          ...(item.title === undefined ? {} : { title: item.title }),
           ...(firstUserMsgId === undefined ? {} : { firstUserMsgId }),
         })
-        await ensureWorkspaceAttached(ctx, existing.header.cwd ?? resolvedCwd, dshSessionId)
-        if (changed) refreshed += 1
-        else skipped += 1
-        continue
-      }
 
-      // Case 3: Brand-new historical `agy` session -> create, persist, warm title cache, attach workspace!
-      const independent = Session.create(dshSessionId, undefined, {
-        version: SESSION_FORMAT_VERSION,
-        id: dshSessionId,
-        createdAt: upstreamUpdatedAt,
-        cwd: resolvedCwd,
-        isSeeded: false,
-      })
-
-      const populated = appendUpdatesToSession(independent, updates, modelId, item.title)
-      if (!populated) {
+        await ensureWorkspaceAttached(ctx, resolvedCwd, dshSessionId)
+        imported += 1
+      } catch (error: unknown) {
+        ctx.logger.warn(`[agy-acp] failed to sync agy session "${item.sessionId}": ${errorChain(error)}`)
         skipped += 1
-        continue
       }
+    }
 
-      const handle = await persistence.create(independent.header)
-      try {
-        const events = independent.snapshotEvents()
-        if (events.length > 0) {
-          await handle.append(events)
+    // On startup, if every listed session was already up-to-date, discover
+    // available models by briefly resuming one idle session instead of creating
+    // an empty dummy session.
+    if (options.discoverModels && !modelsDiscovered && sessions.length > 0) {
+      for (let i = sessions.length - 1; i >= 0; i -= 1) {
+        const candidate = sessions[i]
+        const boundId = options.bindings.findByAgySessionId(candidate.sessionId)
+        const dshId = brandString<SessionId>(boundId ?? `agy-${candidate.sessionId}`)
+        const liveAgent = ctx.get('agents')?.get(dshId)
+        const liveIngestor = options.getLiveIngestor?.(dshId)
+        if (
+          (liveAgent !== undefined && liveAgent.status === 'running')
+          || (ephemeralClient === undefined && liveIngestor?.hasActiveAcpStream)
+        ) {
+          continue
         }
-        await handle.flush()
-      } finally {
-        await handle.close()
+        const cwd = candidate.cwd !== undefined && existsSync(candidate.cwd) ? candidate.cwd : process.cwd()
+        try {
+          const resumed = await client.resumeSession(candidate.sessionId, cwd, [])
+          if (resumed.models?.availableModels !== undefined && resumed.models.availableModels.length > 0) {
+            options.onModelsDiscovered(resumed.models.availableModels, resumed.models.currentModelId)
+            modelsDiscovered = true
+          }
+        } catch {
+          // Try next candidate or let startup fallback handle it.
+        } finally {
+          await client.closeSession(candidate.sessionId)
+        }
+        if (modelsDiscovered) break
       }
+    }
 
-      warmProjectionCache(ctx, independent)
-
-      const firstUserMsgId = extractFirstUserMsgId(independent.snapshotEvents())
-      options.bindings.set(dshSessionId, {
-        agySessionId: item.sessionId,
-        cwd: resolvedCwd,
-        updatedAt: upstreamUpdatedAt,
-        syncedAt: syncStartedAt,
-        ...(firstUserMsgId === undefined ? {} : { firstUserMsgId }),
-      })
-
-      await ensureWorkspaceAttached(ctx, resolvedCwd, dshSessionId)
-      imported += 1
-    } catch (error: unknown) {
-      ctx.logger.warn(`[agy-acp] failed to sync agy session "${item.sessionId}": ${errorChain(error)}`)
-      skipped += 1
+    if (diskSnapshot !== undefined && tracker !== undefined) {
+      tracker.lastSummariesSig = diskSnapshot.summariesSig
+    }
+  } finally {
+    if (ephemeralClient !== undefined) {
+      await ephemeralClient.dispose().catch(() => {})
     }
   }
 
-  // On startup, if every listed session was already up-to-date, discover
-  // available models by briefly resuming one idle session instead of creating
-  // an empty dummy session.
-  if (options.discoverModels && !modelsDiscovered && sessions.length > 0) {
-    for (let i = sessions.length - 1; i >= 0; i -= 1) {
-      const candidate = sessions[i]
-      const boundId = options.bindings.findByAgySessionId(candidate.sessionId)
-      const dshId = brandString<SessionId>(boundId ?? `agy-${candidate.sessionId}`)
-      const liveAgent = ctx.get('agents')?.get(dshId)
-      const liveIngestor = options.getLiveIngestor?.(dshId)
-      if ((liveAgent !== undefined && liveAgent.status === 'running') || liveIngestor?.hasActiveAcpStream) {
-        continue
-      }
-      const cwd = candidate.cwd !== undefined && existsSync(candidate.cwd) ? candidate.cwd : process.cwd()
-      try {
-        const resumed = await options.client.resumeSession(candidate.sessionId, cwd, [])
-        if (resumed.models?.availableModels !== undefined && resumed.models.availableModels.length > 0) {
-          options.onModelsDiscovered(resumed.models.availableModels, resumed.models.currentModelId)
-          modelsDiscovered = true
-        }
-      } catch {
-        // Try next candidate or let startup fallback handle it.
-      } finally {
-        await options.client.closeSession(candidate.sessionId)
-      }
-      if (modelsDiscovered) break
-    }
-  }
-
-  return { listed: sessions.length, imported, refreshed, skipped, modelsDiscovered }
+  return { listed: listedCount, imported, refreshed, skipped, modelsDiscovered }
 }
